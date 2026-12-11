@@ -175,6 +175,113 @@ mod tests {
     use crate::object::{ObjectIdentifier, Stream};
     use crate::pdf::{Pdf, PdfVersion};
 
+    /// The bytes of a file whose reads start to panic once `fuse` runs out, as a mapped file
+    /// on a drive that went away would.
+    #[cfg(feature = "std")]
+    struct Flaky {
+        bytes: Vec<u8>,
+        fuse: core::sync::atomic::AtomicIsize,
+    }
+
+    #[cfg(feature = "std")]
+    impl AsRef<[u8]> for Flaky {
+        fn as_ref(&self) -> &[u8] {
+            use core::sync::atomic::Ordering;
+            assert!(
+                self.fuse.fetch_sub(1, Ordering::Relaxed) != 0,
+                "read failed"
+            );
+            &self.bytes
+        }
+    }
+
+    /// A panic while the xref map is locked for its repair must not poison it: the document
+    /// would panic on every later read, also those of other objects on other threads.
+    #[cfg(feature = "std")]
+    #[test]
+    fn panic_during_repair_does_not_poison_the_xref() {
+        use core::sync::atomic::Ordering;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        // The entry of object 4 points at object 3, so reading it repairs the table.
+        let mut bytes = b"%PDF-1.7
+"
+        .to_vec();
+        let mut offsets = Vec::new();
+        for (index, object) in [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>",
+            "<< /Marker true >>",
+        ]
+        .iter()
+        .enumerate()
+        {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(
+                std::format!(
+                    "{} 0 obj
+{object}
+endobj
+",
+                    index + 1
+                )
+                .as_bytes(),
+            );
+        }
+        offsets[3] = offsets[2];
+        let xref = bytes.len();
+        bytes.extend_from_slice(
+            b"xref
+0 5
+0000000000 65535 f 
+",
+        );
+        for offset in offsets {
+            bytes.extend_from_slice(
+                std::format!(
+                    "{offset:010} 00000 n 
+"
+                )
+                .as_bytes(),
+            );
+        }
+        bytes.extend_from_slice(
+            std::format!(
+                "trailer
+<< /Size 5 /Root 1 0 R >>
+startxref
+{xref}
+%%EOF
+"
+            )
+            .as_bytes(),
+        );
+
+        let mut panicked = 0;
+        // Whichever read of the bytes fails, the document stays readable afterwards.
+        for fuse in 0..64 {
+            let data = std::sync::Arc::new(Flaky {
+                bytes: bytes.clone(),
+                fuse: isize::MAX.into(),
+            });
+            let pdf = Pdf::new(data.clone()).unwrap();
+            data.fuse.store(fuse, Ordering::Relaxed);
+            let damaged = ObjectIdentifier::new(4, 0);
+            let read = catch_unwind(AssertUnwindSafe(|| {
+                pdf.xref().get::<crate::object::Dict<'_>>(damaged)
+            }));
+            panicked += usize::from(read.is_err());
+            data.fuse.store(isize::MAX, Ordering::Relaxed);
+            let again = pdf.xref().get::<crate::object::Dict<'_>>(damaged);
+            assert!(
+                again.is_some_and(|dict| dict.contains_key("Marker")),
+                "fuse {fuse}"
+            );
+        }
+        assert!(panicked > 1, "no read failed inside the repair");
+    }
+
     #[test]
     fn issue_49() {
         let _ = Pdf::new(Vec::new());

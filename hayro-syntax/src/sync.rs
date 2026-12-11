@@ -63,7 +63,10 @@ pub(crate) trait MutexExt<T> {
 #[cfg(feature = "std")]
 impl<T> MutexExt<T> for Mutex<T> {
     fn get(&self) -> MutexGuard<'_, T> {
-        self.lock().unwrap()
+        // A panic while the lock was held leaves the value as it was before the panic: every
+        // holder replaces it in one step. Later readers must not panic for it as well.
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -82,11 +85,13 @@ pub(crate) trait RwLockExt<T> {
 #[cfg(feature = "std")]
 impl<T> RwLockExt<T> for RwLock<T> {
     fn get(&self) -> RwLockReadGuard<'_, T> {
-        self.read().unwrap()
+        self.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn put(&self) -> RwLockWriteGuard<'_, T> {
-        self.write().unwrap()
+        self.write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
