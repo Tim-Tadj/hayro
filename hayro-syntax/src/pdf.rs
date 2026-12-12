@@ -172,8 +172,78 @@ impl PdfVersion {
 
 #[cfg(test)]
 mod tests {
-    use crate::object::{ObjectIdentifier, Stream};
+    use crate::object::{Dict, ObjectIdentifier, Stream};
     use crate::pdf::{Pdf, PdfVersion};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    struct FlakyData {
+        bytes: Vec<u8>,
+        reads_left: AtomicIsize,
+    }
+
+    impl AsRef<[u8]> for FlakyData {
+        fn as_ref(&self) -> &[u8] {
+            assert_ne!(self.reads_left.fetch_sub(1, Ordering::Relaxed), 0);
+            &self.bytes
+        }
+    }
+
+    // The xref entry of object 4 points at object 3, so reading object 4 repairs the table.
+    fn pdf_with_wrong_xref_entry() -> Vec<u8> {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>",
+            "<< /Marker true >>",
+        ];
+
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        let mut offsets = vec![];
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.extend(format!("{} 0 obj\n{object}\nendobj\n", index + 1).bytes());
+        }
+        offsets[3] = offsets[2];
+
+        let xref_offset = bytes.len();
+        bytes.extend(b"xref\n0 5\n0000000000 65535 f \n");
+        for offset in offsets {
+            bytes.extend(format!("{offset:010} 00000 n \n").bytes());
+        }
+        bytes.extend(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n")
+                .bytes(),
+        );
+
+        bytes
+    }
+
+    #[test]
+    fn panic_during_xref_repair_keeps_pdf_readable() {
+        let id = ObjectIdentifier::new(4, 0);
+        let mut panics = 0;
+
+        // The repair is one of the first reads of the data, so fail each of them in turn.
+        for reads_left in 0..8 {
+            let data = Arc::new(FlakyData {
+                bytes: pdf_with_wrong_xref_entry(),
+                reads_left: isize::MAX.into(),
+            });
+            let pdf = Pdf::new(data.clone()).unwrap();
+
+            data.reads_left.store(reads_left, Ordering::Relaxed);
+            let first = catch_unwind(AssertUnwindSafe(|| pdf.xref().get::<Dict<'_>>(id)));
+            panics += usize::from(first.is_err());
+
+            data.reads_left.store(isize::MAX, Ordering::Relaxed);
+            let second = pdf.xref().get::<Dict<'_>>(id).unwrap();
+            assert!(second.contains_key("Marker"));
+        }
+
+        assert!(panics > 1);
+    }
 
     #[test]
     fn issue_49() {

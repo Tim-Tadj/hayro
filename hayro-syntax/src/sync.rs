@@ -39,6 +39,9 @@ pub(crate) use std::sync::RwLock;
 pub(crate) use core::cell::RefCell as RwLock;
 
 #[cfg(feature = "std")]
+use std::sync::PoisonError;
+
+#[cfg(feature = "std")]
 pub(crate) type MutexGuard<'a, T> = std::sync::MutexGuard<'a, T>;
 
 #[cfg(not(feature = "std"))]
@@ -63,7 +66,8 @@ pub(crate) trait MutexExt<T> {
 #[cfg(feature = "std")]
 impl<T> MutexExt<T> for Mutex<T> {
     fn get(&self) -> MutexGuard<'_, T> {
-        self.lock().unwrap()
+        // Every holder leaves the value consistent, so a poisoned lock stays usable.
+        self.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -82,11 +86,11 @@ pub(crate) trait RwLockExt<T> {
 #[cfg(feature = "std")]
 impl<T> RwLockExt<T> for RwLock<T> {
     fn get(&self) -> RwLockReadGuard<'_, T> {
-        self.read().unwrap()
+        self.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn put(&self) -> RwLockWriteGuard<'_, T> {
-        self.write().unwrap()
+        self.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
