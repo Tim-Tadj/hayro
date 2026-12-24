@@ -403,6 +403,14 @@ impl XRef {
         }
     }
 
+    /// Whether the table was rebuilt from the objects in the file.
+    pub fn is_rebuilt(&self) -> bool {
+        match &self.0 {
+            Inner::Dummy => false,
+            Inner::Some(r) => r.map.get().repaired,
+        }
+    }
+
     pub(crate) fn objects(&self) -> impl IntoIterator<Item = Object<'_>> + '_ {
         match &self.0 {
             Inner::Dummy => unimplemented!(),

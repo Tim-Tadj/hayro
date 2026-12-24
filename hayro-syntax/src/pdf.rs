@@ -266,6 +266,7 @@ startxref
                 fuse: isize::MAX.into(),
             });
             let pdf = Pdf::new(data.clone()).unwrap();
+            assert!(!pdf.xref().is_rebuilt());
             data.fuse.store(fuse, Ordering::Relaxed);
             let damaged = ObjectIdentifier::new(4, 0);
             let read = catch_unwind(AssertUnwindSafe(|| {
@@ -278,6 +279,7 @@ startxref
                 again.is_some_and(|dict| dict.contains_key("Marker")),
                 "fuse {fuse}"
             );
+            assert!(pdf.xref().is_rebuilt());
         }
         assert!(panicked > 1, "no read failed inside the repair");
     }
