@@ -1142,8 +1142,13 @@ fn may_continue_array(data: &[u8]) -> bool {
     let mut depth = 0_usize;
     loop {
         r.skip_white_spaces_and_comments();
-        if r.peek_byte() == Some(b'(') && r.skip::<object::String<'_>>(false).is_some() {
-            continue;
+        if r.peek_byte() == Some(b'(') {
+            if r.skip::<object::String<'_>>(false).is_some() {
+                continue;
+            }
+            // Trying every later string would be quadratic, so count each `]` left as a real one.
+            let rest = r.tail().unwrap_or_default();
+            return rest.iter().filter(|&&b| b == b']').count() > depth;
         }
         match r.read_byte() {
             Some(b'[') => depth += 1,
@@ -1228,6 +1233,7 @@ mod tests {
 
     #[test]
     fn object_stream_member_data() {
+        let unclosed = format!("[1] {}", "(".repeat(1_000_000));
         for (count, header, body, expected) in [
             (1, "1 0 ", "[1] 2]", Some("[1] 2]")),
             (2, "1 0 2 7 ", "[1] 2] <<>>", Some("[1] 2] ")),
@@ -1238,12 +1244,16 @@ mod tests {
             (2, "1 0 2 3 ", "[1] 2 0 R", None),
             (2, "1 0 2 3 ", "[1] << /A --1 >>", Some("[1]")),
             (2, "1 0 2 3 ", "[1] [(]) % ]\n2] endobj", Some("[1]")),
+            (2, "1 0 2 3 ", "[1] ( ([) 2]", None),
+            (2, "1 0 2 3 ", "[1] ( (%) 2]", None),
+            (2, "1 0 2 3 ", "[1] [(2]", Some("[1]")),
+            (2, "1 0 2 3 ", unclosed.as_str(), Some("[1]")),
         ] {
             let objects = object_stream(count, header, body);
             assert_eq!(
                 objects.member_data(0),
                 expected.map(str::as_bytes),
-                "{header}{body}"
+                "{header}{body:.20}"
             );
         }
     }
