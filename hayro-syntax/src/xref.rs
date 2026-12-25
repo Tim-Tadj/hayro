@@ -434,6 +434,25 @@ impl XRef {
         }
     }
 
+    /// The bytes of an object in an object stream, unless the next object's offset is damaged.
+    pub fn packed_object_data(&self, id: ObjectIdentifier) -> Option<&[u8]> {
+        let Inner::Some(repr) = &self.0 else {
+            return None;
+        };
+        let entry = *repr.map.get().xref_map.get(&id)?;
+        let ctx = ReaderContext::new(self, false);
+        let (stream, index) = match entry {
+            EntryType::Normal(_) => return None,
+            EntryType::ObjStream(stream, index) => {
+                let read = || self.get_with(ObjectIdentifier::new(stream, 0), &ctx);
+                let key = ObjectStreamKey::Number(stream);
+                (repr.data.object_stream(key, read)?, index)
+            }
+            EntryType::StreamCopy(offset, index) => (repr.data.stream_copy(offset, &ctx)?, index),
+        };
+        (stream.obj_number(index)? == id.obj_number).then(|| stream.member_data(index))?
+    }
+
     pub(crate) fn objects(&self) -> impl IntoIterator<Item = Object<'_>> + '_ {
         match &self.0 {
             Inner::Dummy => unimplemented!(),
@@ -616,13 +635,7 @@ impl XRef {
                 ctx.set_in_object_stream(false);
                 ctx.parent_chain_push(id);
 
-                repr.data
-                    .object_stream(ObjectStreamKey::Offset(offset), || {
-                        r.jump(offset);
-                        let stream = r.read_with_context::<IndirectObject<Stream<'_>>>(&ctx)?;
-                        Some(stream.get())
-                    })?
-                    .get(index, &ctx)
+                repr.data.stream_copy(offset, &ctx)?.get(index, &ctx)
             }
         }
     }
@@ -1106,6 +1119,20 @@ impl ObjectStream {
 
         r.read_with_context::<T>(&ctx)
     }
+
+    fn member_data(&self, index: u32) -> Option<&[u8]> {
+        let members = self.members.as_ref()?;
+        let index = index as usize;
+        if let Some((_, next)) = members.get(index + 1) {
+            let mut r = Reader::new(&self.data[next.clone()?]);
+            r.skip::<Object<'_>>(false)?;
+            r.skip_white_spaces_and_comments();
+            if !r.at_end() {
+                return None;
+            }
+        }
+        Some(&self.data[members.get(index)?.1.clone()?])
+    }
 }
 
 fn parse_metadata(info_dict: &Dict<'_>) -> Metadata {
@@ -1177,6 +1204,24 @@ mod tests {
         assert!(objects.get::<Object<'_>>(1, &ctx).is_none());
         assert!(objects.get::<Object<'_>>(2, &ctx).is_none());
         assert_eq!(objects.get::<u32>(3, &ctx), Some(42));
+    }
+
+    #[test]
+    fn object_stream_member_data() {
+        for (count, header, body, expected) in [
+            (1, "1 0 ", "[1] 2]", Some("[1] 2]")),
+            (2, "1 0 2 7 ", "[1] 2] <<>>", Some("[1] 2] ")),
+            (2, "1 0 2 0 ", "[1] 2]", None),
+            (2, "1 0 2 9 ", "[1] 2]", None),
+            (2, "1 0 2 3 ", "[1] 2]", None),
+        ] {
+            let objects = object_stream(count, header, body);
+            assert_eq!(
+                objects.member_data(0),
+                expected.map(str::as_bytes),
+                "{header}{body}"
+            );
+        }
     }
 
     #[test]
@@ -1374,6 +1419,11 @@ mod tests {
                     assert_eq!(
                         [read(3), read(4)],
                         expected.map(|t| Some(t.into())),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        xref.packed_object_data(id(4)),
+                        Some(format!("({})", expected[1]).as_bytes()),
                         "{case}"
                     );
                     assert_eq!(xref.may_have_lost(id(9)), may_have_lost, "{case}");

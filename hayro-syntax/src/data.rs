@@ -1,4 +1,6 @@
 use crate::object::Stream;
+use crate::object::indirect::IndirectObject;
+use crate::reader::{Reader, ReaderContext, ReaderExt};
 use crate::sync::FxHashMap;
 use crate::sync::{Arc, Mutex, MutexExt};
 use crate::util::SegmentList;
@@ -106,5 +108,18 @@ impl Data {
         locked.insert(key, idx);
 
         Some(object_stream)
+    }
+
+    /// The object stream that a repair found at `offset`.
+    pub(crate) fn stream_copy(
+        &self,
+        offset: usize,
+        ctx: &ReaderContext<'_>,
+    ) -> Option<&ObjectStream> {
+        self.object_stream(ObjectStreamKey::Offset(offset), || {
+            let mut r = Reader::new(self.data.as_ref().get(offset..)?);
+            let stream = r.read_with_context::<IndirectObject<Stream<'_>>>(ctx)?;
+            Some(stream.get())
+        })
     }
 }
