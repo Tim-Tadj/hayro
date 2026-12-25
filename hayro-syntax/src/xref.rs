@@ -1084,6 +1084,7 @@ fn parse_metadata(info_dict: &Dict<'_>) -> Metadata {
 mod tests {
     use super::*;
     use alloc::format;
+    use alloc::string::ToString;
 
     fn object_stream(count: usize, header: &str, body: &str) -> ObjectStream {
         let first = header.len();
@@ -1145,6 +1146,52 @@ mod tests {
     fn find_last_xref_uses_last_startxref() {
         let pdf = b"%PDF-1.0\nstartxref\n5\n%%EOF\nstartxref\n42\n%%EOF";
         assert_eq!(find_last_xref_pos(pdf), Some(42));
+    }
+
+    #[test]
+    fn repair_reads_the_later_copy_of_an_object_stream() {
+        let copy = |header: &str, body: &str| {
+            let first = header.len();
+            let len = first + body.len();
+            format!(
+                "5 0 obj\n<< /Type /ObjStm /N 2 /First {first} /Length {len} >>\nstream\n\
+                 {header}{body}\nendstream\nendobj\n"
+            )
+        };
+        let mut pdf = "%PDF-1.7\n".to_string();
+        let mut offsets = vec![];
+        for object in [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n".to_string(),
+            copy("3 0 4 3 ", "31 41"),
+            copy("4 0 3 3 ", "42 32"),
+            "6 0 obj\n61\nendobj\n".to_string(),
+        ] {
+            offsets.push(pdf.len());
+            pdf.push_str(&object);
+        }
+        let trailer = b"<< /Root 1 0 R >>";
+        pdf.push_str("trailer\n<< /Root 1 0 R >>\n");
+
+        let id = |number| ObjectIdentifier::new(number, 0);
+        let xref_map = [
+            (id(1), EntryType::Normal(offsets[0])),
+            (id(2), EntryType::Normal(offsets[1])),
+            (id(3), EntryType::ObjStream(5, 0)),
+            (id(4), EntryType::ObjStream(5, 1)),
+            (id(5), EntryType::Normal(offsets[2])),
+            (id(6), EntryType::Normal(offsets[4] + 1)),
+        ]
+        .into_iter()
+        .collect();
+        let input = XRefInput::TrailerDictData(trailer);
+        let xref = XRef::new(pdf.into_bytes().into(), xref_map, input, false, b"").unwrap();
+
+        assert_eq!(xref.get::<u32>(id(3)), Some(31));
+        assert_eq!(xref.get::<u32>(id(6)), Some(61));
+        assert!(xref.is_rebuilt());
+        assert_eq!(xref.get::<u32>(id(3)), Some(32));
+        assert_eq!(xref.get::<u32>(id(4)), Some(42));
     }
 
     #[test]
