@@ -56,7 +56,8 @@ pub(crate) struct Data {
     data: PdfData,
     // 32 segments are more than enough as we can't have more objects than this.
     object_streams: SegmentList<ObjectStream, 32>,
-    map: Mutex<FxHashMap<ObjectIdentifier, usize>>,
+    // Keyed by offset too, as a repair may point an identifier at another copy.
+    map: Mutex<FxHashMap<(ObjectIdentifier, usize), usize>>,
 }
 
 impl Debug for Data {
@@ -81,9 +82,11 @@ impl Data {
     pub(crate) fn object_stream(
         &self,
         id: ObjectIdentifier,
+        offset: usize,
         ctx: &ReaderContext<'_>,
     ) -> Option<&ObjectStream> {
-        if let Some(&idx) = self.map.get().get(&id) {
+        let key = (id, offset);
+        if let Some(&idx) = self.map.get().get(&key) {
             return self.object_streams.get(idx);
         }
 
@@ -92,13 +95,13 @@ impl Data {
         let object_stream = ObjectStream::new(&stream)?;
 
         let mut locked = self.map.get();
-        if let Some(&idx) = locked.get(&id) {
+        if let Some(&idx) = locked.get(&key) {
             return self.object_streams.get(idx);
         }
 
         let idx = locked.len();
         let object_stream = self.object_streams.get_or_init(idx, || object_stream);
-        locked.insert(id, idx);
+        locked.insert(key, idx);
 
         Some(object_stream)
     }

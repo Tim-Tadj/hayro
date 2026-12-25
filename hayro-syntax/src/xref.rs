@@ -557,16 +557,14 @@ impl XRef {
                     return None;
                 }
 
-                if !matches!(
-                    repr.map.get().xref_map.get(&obj_stream_id),
-                    Some(EntryType::Normal(_))
-                ) {
-                    return None;
-                }
+                let offset = match repr.map.get().xref_map.get(&obj_stream_id) {
+                    Some(EntryType::Normal(offset)) => *offset,
+                    _ => return None,
+                };
 
                 ctx.parent_chain_push(id);
 
-                let object_stream = repr.data.object_stream(obj_stream_id, &ctx)?;
+                let object_stream = repr.data.object_stream(obj_stream_id, offset, &ctx)?;
 
                 if object_stream.obj_number(index) == Some(id.obj_number) {
                     return object_stream.get(index, &ctx);
