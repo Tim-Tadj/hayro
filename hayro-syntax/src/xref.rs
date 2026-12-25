@@ -12,7 +12,7 @@ use crate::object::dict::keys::{
 };
 use crate::object::dict::probe_dict;
 use crate::object::indirect::IndirectObject;
-use crate::object::{Array, MaybeRef};
+use crate::object::{Array, MaybeRef, ObjRef};
 use crate::object::{DateTime, Dict};
 use crate::object::{Object, ObjectLike};
 use crate::pdf::PdfVersion;
@@ -411,7 +411,8 @@ impl XRef {
         }
     }
 
-    /// The bytes of an object in an object stream, unless the next object's offset is damaged.
+    /// The bytes of an object in an object stream, unless the next object's offset is damaged or
+    /// its bytes could be the rest of an array in this one.
     pub fn packed_object_data(&self, id: ObjectIdentifier) -> Option<&[u8]> {
         let Inner::Some(repr) = &self.0 else {
             return None;
@@ -1067,15 +1068,34 @@ impl ObjectStream {
 
     fn member_data(&self, index: u32) -> Option<&[u8]> {
         let index = index as usize;
-        if let Some((_, next)) = self.members.get(index + 1) {
-            let mut r = Reader::new(&self.data[next.clone()?]);
-            r.skip::<Object<'_>>(false)?;
-            r.skip_white_spaces_and_comments();
-            if !r.at_end() {
-                return None;
-            }
+        if let Some((_, next)) = self.members.get(index + 1)
+            && may_continue_array(&self.data[next.clone()?])
+        {
+            return None;
         }
         Some(&self.data[self.members.get(index)?.1.clone()?])
+    }
+}
+
+/// Whether `data` starts with a reference or closes an array it didn't open.
+fn may_continue_array(data: &[u8]) -> bool {
+    let mut r = Reader::new(data);
+    if r.skip::<ObjRef>(false).is_some() {
+        return true;
+    }
+    let mut depth = 0_usize;
+    loop {
+        r.skip_white_spaces_and_comments();
+        if r.peek_byte() == Some(b'(') && r.skip::<object::String<'_>>(false).is_some() {
+            continue;
+        }
+        match r.read_byte() {
+            Some(b'[') => depth += 1,
+            Some(b']') if depth == 0 => return true,
+            Some(b']') => depth -= 1,
+            Some(_) => {}
+            None => return false,
+        }
     }
 }
 
@@ -1157,6 +1177,10 @@ mod tests {
             (2, "1 0 2 0 ", "[1] 2]", None),
             (2, "1 0 2 9 ", "[1] 2]", None),
             (2, "1 0 2 3 ", "[1] 2]", None),
+            (2, "1 0 2 3 ", "[1] [2] 3]", None),
+            (2, "1 0 2 3 ", "[1] 2 0 R", None),
+            (2, "1 0 2 3 ", "[1] << /A --1 >>", Some("[1]")),
+            (2, "1 0 2 3 ", "[1] [(]) % ]\n2] endobj", Some("[1]")),
         ] {
             let objects = object_stream(count, header, body);
             assert_eq!(
