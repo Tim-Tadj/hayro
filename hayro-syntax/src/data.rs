@@ -56,8 +56,8 @@ pub(crate) struct Data {
     data: PdfData,
     // 32 segments are more than enough as we can't have more objects than this.
     object_streams: SegmentList<ObjectStream, 32>,
-    // Keyed by offset too, as a repair may point an identifier at another copy.
-    map: Mutex<FxHashMap<(ObjectIdentifier, usize), usize>>,
+    // Keyed by whether the xref was repaired too, as that may change what a stream holds.
+    map: Mutex<FxHashMap<(ObjectIdentifier, bool), usize>>,
 }
 
 impl Debug for Data {
@@ -82,10 +82,10 @@ impl Data {
     pub(crate) fn object_stream(
         &self,
         id: ObjectIdentifier,
-        offset: usize,
+        was_repaired: bool,
         ctx: &ReaderContext<'_>,
     ) -> Option<&ObjectStream> {
-        let key = (id, offset);
+        let key = (id, was_repaired);
         if let Some(&idx) = self.map.get().get(&key) {
             return self.object_streams.get(idx);
         }
