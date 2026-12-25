@@ -411,6 +411,22 @@ impl XRef {
         }
     }
 
+    /// The bytes of an object in an object stream, unless the next object's offset is damaged.
+    pub fn packed_object_data(&self, id: ObjectIdentifier) -> Option<&[u8]> {
+        let Inner::Some(repr) = &self.0 else {
+            return None;
+        };
+        let entry = *repr.map.get().xref_map.get(&id)?;
+        let EntryType::ObjStream(stream, index) = entry else {
+            return None;
+        };
+        let ctx = ReaderContext::new(self, false);
+        let stream = repr
+            .data
+            .object_stream(ObjectIdentifier::new(stream, 0), &ctx)?;
+        (stream.obj_number(index)? == id.obj_number).then(|| stream.member_data(index))?
+    }
+
     pub(crate) fn objects(&self) -> impl IntoIterator<Item = Object<'_>> + '_ {
         match &self.0 {
             Inner::Dummy => unimplemented!(),
@@ -1049,6 +1065,19 @@ impl ObjectStream {
 
         r.read_with_context::<T>(&ctx)
     }
+
+    fn member_data(&self, index: u32) -> Option<&[u8]> {
+        let index = index as usize;
+        if let Some((_, next)) = self.members.get(index + 1) {
+            let mut r = Reader::new(&self.data[next.clone()?]);
+            r.skip::<Object<'_>>(false)?;
+            r.skip_white_spaces_and_comments();
+            if !r.at_end() {
+                return None;
+            }
+        }
+        Some(&self.data[self.members.get(index)?.1.clone()?])
+    }
 }
 
 fn parse_metadata(info_dict: &Dict<'_>) -> Metadata {
@@ -1119,6 +1148,24 @@ mod tests {
         assert!(objects.get::<Object<'_>>(1, &ctx).is_none());
         assert!(objects.get::<Object<'_>>(2, &ctx).is_none());
         assert_eq!(objects.get::<u32>(3, &ctx), Some(42));
+    }
+
+    #[test]
+    fn object_stream_member_data() {
+        for (count, header, body, expected) in [
+            (1, "1 0 ", "[1] 2]", Some("[1] 2]")),
+            (2, "1 0 2 7 ", "[1] 2] <<>>", Some("[1] 2] ")),
+            (2, "1 0 2 0 ", "[1] 2]", None),
+            (2, "1 0 2 9 ", "[1] 2]", None),
+            (2, "1 0 2 3 ", "[1] 2]", None),
+        ] {
+            let objects = object_stream(count, header, body);
+            assert_eq!(
+                objects.member_data(0),
+                expected.map(str::as_bytes),
+                "{header}{body}"
+            );
+        }
     }
 
     #[test]
