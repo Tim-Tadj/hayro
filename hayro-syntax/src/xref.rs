@@ -99,6 +99,8 @@ fn fallback_xref_map_inner<'a>(
                     xref_map.insert(obj_id, EntryType::Normal(cur_pos));
                     last_obj = Some((obj_id, cur_pos));
                     dummy_ctx.set_obj_number(obj_id);
+                } else {
+                    lost.insert(obj_id);
                 }
             } else {
                 r.forward_while(|b| !is_white_space_character(b));
@@ -419,19 +421,22 @@ impl XRef {
         }
     }
 
-    /// Whether the object is missing but may be in the file: after the table was rebuilt, an
-    /// object stream lists it without giving it, or cannot be read at all.
+    /// Whether the object can't be read though the file lists it, or may list it in an object
+    /// stream that can't be read. An object that the file doesn't list, or lists as free, is null.
     pub fn may_have_lost(&self, id: ObjectIdentifier) -> bool {
-        match &self.0 {
-            Inner::Dummy => false,
-            Inner::Some(r) => {
-                let map = r.map.get();
-                // Object streams hold objects of generation 0 only.
-                id.gen_number == 0
-                    && !map.xref_map.contains_key(&id)
-                    && (map.has_unread_streams || map.lost.contains(&id))
-            }
+        let Inner::Some(r) = &self.0 else {
+            return false;
+        };
+        // Reading the object may repair the table.
+        if self.get::<Object<'_>>(id).is_some() {
+            return false;
         }
+
+        let map = r.map.get();
+        map.xref_map.contains_key(&id)
+            || map.lost.contains(&id)
+            // Object streams hold objects of generation 0 only.
+            || (id.gen_number == 0 && map.has_unread_streams)
     }
 
     /// The bytes of an object in an object stream, unless the next object's offset is damaged or
@@ -510,7 +515,10 @@ impl XRef {
             return;
         }
 
-        let (map, _) = fallback_xref_map(r.data.get(), &r.password);
+        let (mut map, _) = fallback_xref_map(r.data.get(), &r.password);
+        let listed = locked.xref_map.keys();
+        map.lost
+            .extend(listed.filter(|&id| !map.xref_map.contains_key(id)));
         *locked = map;
     }
 
@@ -691,7 +699,7 @@ type XrefMap = FxHashMap<ObjectIdentifier, EntryType>;
 struct MapRepr {
     xref_map: XrefMap,
     repaired: bool,
-    /// Objects that a repair found listed in an object stream that could not give them.
+    /// Objects that a repair found listed, but not in a form that can be read.
     lost: BTreeSet<ObjectIdentifier>,
     has_unread_streams: bool,
 }
@@ -1475,6 +1483,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_listed_object_that_cannot_be_read_is_lost() {
+        let mut pdf = "%PDF-1.7\n".to_string();
+        let mut offsets = vec![];
+        for object in [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n",
+            "3 0 obj\n<< /Type /ObjStm /N 2 /First 8 /Length 10 >>\nstream\n4 0 5 9 41\nendstream\nendobj\n",
+            "6 0 obj\nendobj\n",
+            "7 0 obj\n<< /A [1 >>\nendobj\n",
+        ] {
+            offsets.push(pdf.len());
+            pdf.push_str(object);
+        }
+        pdf.push_str("trailer\n<< /Root 1 0 R >>\n");
+
+        let id = |number| ObjectIdentifier::new(number, 0);
+        let mut xref_map: XrefMap = [
+            (id(1), EntryType::Normal(offsets[0])),
+            (id(2), EntryType::Normal(offsets[1])),
+            (id(3), EntryType::Normal(offsets[2])),
+            (id(4), EntryType::ObjStream(3, 0)),
+            (id(5), EntryType::ObjStream(3, 1)),
+            (id(6), EntryType::Normal(offsets[3])),
+        ]
+        .into_iter()
+        .collect();
+        let read = |xref_map: &XrefMap| {
+            let map = MapRepr {
+                xref_map: xref_map.clone(),
+                ..MapRepr::default()
+            };
+            let input = XRefInput::TrailerDictData(b"<< /Root 1 0 R >>");
+            XRef::new(pdf.clone().into_bytes().into(), map, input, b"").unwrap()
+        };
+        let lost = |xref: &XRef| -> Vec<u32> {
+            let lost = (1..12).filter(|&number| xref.may_have_lost(id(number)));
+            lost.collect()
+        };
+
+        let xref = read(&xref_map);
+        assert_eq!(lost(&xref), [5]);
+        assert!(!xref.is_rebuilt());
+
+        // Object 8 is listed but nowhere in the file.
+        xref_map.insert(id(7), EntryType::Normal(offsets[4]));
+        xref_map.insert(id(8), EntryType::Normal(offsets[4]));
+        let xref = read(&xref_map);
+        assert_eq!(lost(&xref), [5, 7, 8]);
+        assert!(xref.is_rebuilt());
+        // Without the table, only what the file itself shows.
+        let data = pdf.clone().into_bytes().into();
+        let (map, _) = fallback_xref_map(&data, b"");
+        assert_eq!(map.lost, BTreeSet::from([id(5), id(7)]));
     }
 
     #[test]
