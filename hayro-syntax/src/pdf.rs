@@ -203,7 +203,8 @@ mod tests {
         use core::sync::atomic::Ordering;
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        // The entry of object 4 points at object 3, so reading it repairs the table.
+        // The entry of object 4 points at object 3, so reading it repairs the table. The table
+        // also lists an object 5, which the file does not have.
         let mut bytes = b"%PDF-1.7
 "
         .to_vec();
@@ -230,10 +231,11 @@ endobj
             );
         }
         offsets[3] = offsets[2];
+        offsets.push(offsets[2]);
         let xref = bytes.len();
         bytes.extend_from_slice(
             b"xref
-0 5
+0 6
 0000000000 65535 f 
 ",
         );
@@ -249,7 +251,7 @@ endobj
         bytes.extend_from_slice(
             std::format!(
                 "trailer
-<< /Size 5 /Root 1 0 R >>
+<< /Size 6 /Root 1 0 R >>
 startxref
 {xref}
 %%EOF
@@ -280,8 +282,8 @@ startxref
                 "fuse {fuse}"
             );
             assert!(pdf.xref().is_rebuilt());
-            assert!(pdf.xref().contains(damaged));
-            assert!(!pdf.xref().contains(ObjectIdentifier::new(9, 0)));
+            let listed = [4, 5, 9].map(|n| pdf.xref().contains(ObjectIdentifier::new(n, 0)));
+            assert_eq!(listed, [true, true, false]);
         }
         assert!(panicked > 1, "no read failed inside the repair");
     }

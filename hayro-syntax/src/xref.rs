@@ -28,6 +28,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::max;
 use core::iter;
+use core::mem;
 use core::ops::{Deref, Range};
 
 pub(crate) const XREF_ENTRY_LEN: usize = 20;
@@ -267,7 +268,11 @@ impl XRef {
 
         let mut xref = Self(Inner::Some(Arc::new(SomeRepr {
             data: Arc::new(Data::new(data)),
-            map: Arc::new(RwLock::new(MapRepr { xref_map, repaired })),
+            map: Arc::new(RwLock::new(MapRepr {
+                xref_map,
+                repaired,
+                lost: BTreeSet::new(),
+            })),
             decryptor: None,
             has_ocgs: false,
             metadata: Arc::new(Metadata::default()),
@@ -411,11 +416,14 @@ impl XRef {
         }
     }
 
-    /// Whether the table has an entry for `id`, readable or not.
+    /// Whether the table has an entry for `id`, or had one before it was rebuilt.
     pub fn contains(&self, id: ObjectIdentifier) -> bool {
         match &self.0 {
             Inner::Dummy => false,
-            Inner::Some(r) => r.map.get().xref_map.contains_key(&id),
+            Inner::Some(r) => {
+                let map = r.map.get();
+                map.xref_map.contains_key(&id) || map.lost.contains(&id)
+            }
         }
     }
 
@@ -491,7 +499,11 @@ impl XRef {
         }
 
         let (xref_map, _) = fallback_xref_map(r.data.get(), &r.password);
-        locked.xref_map = xref_map;
+        let listed = mem::replace(&mut locked.xref_map, xref_map);
+        locked.lost = listed
+            .into_keys()
+            .filter(|id| !locked.xref_map.contains_key(id))
+            .collect();
         locked.repaired = true;
     }
 
@@ -648,6 +660,8 @@ type XrefMap = FxHashMap<ObjectIdentifier, EntryType>;
 struct MapRepr {
     xref_map: XrefMap,
     repaired: bool,
+    /// Objects of the file's own table that a repair did not find.
+    lost: BTreeSet<ObjectIdentifier>,
 }
 
 #[derive(Debug, Copy, Clone)]
