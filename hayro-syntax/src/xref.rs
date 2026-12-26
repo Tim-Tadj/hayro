@@ -23,7 +23,7 @@ use crate::trivia::is_white_space_character;
 use crate::util::findr_needle;
 use crate::{PdfData, object};
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::max;
@@ -76,7 +76,7 @@ fn fallback_xref_map_inner<'a>(
     password: &[u8],
 ) -> (MapRepr, Option<XRefInput<'a>>) {
     let mut xref_map: XrefMap = FxHashMap::default();
-    let mut lost = BTreeSet::new();
+    let mut lost = BTreeMap::new();
     let mut has_unread_streams = false;
     let mut stream_ids = BTreeSet::new();
     let mut trailer_dicts = vec![];
@@ -100,7 +100,7 @@ fn fallback_xref_map_inner<'a>(
                     last_obj = Some((obj_id, cur_pos));
                     dummy_ctx.set_obj_number(obj_id);
                 } else {
-                    lost.insert(obj_id);
+                    lost.insert(obj_id, EntryType::Normal(cur_pos));
                 }
             } else {
                 r.forward_while(|b| !is_white_space_character(b));
@@ -155,16 +155,16 @@ fn fallback_xref_map_inner<'a>(
                                     continue;
                                 }
 
+                                let entry = EntryType::StreamCopy(stream_pos, idx as u32);
                                 // An earlier copy may still have what this one lost.
                                 if obj_stream
                                     .as_ref()
                                     .and_then(|s| s.get::<Object<'_>>(idx as u32, &dummy_ctx))
                                     .is_some()
                                 {
-                                    xref_map
-                                        .insert(id, EntryType::StreamCopy(stream_pos, idx as u32));
+                                    xref_map.insert(id, entry);
                                 } else {
-                                    lost.insert(id);
+                                    lost.insert(id, entry);
                                 }
                             }
                         }
@@ -434,7 +434,7 @@ impl XRef {
 
         let map = r.map.get();
         map.xref_map.contains_key(&id)
-            || map.lost.contains(&id)
+            || map.lost.contains_key(&id)
             // Object streams hold objects of generation 0 only.
             || (id.gen_number == 0 && map.has_unread_streams)
     }
@@ -457,6 +457,45 @@ impl XRef {
             EntryType::StreamCopy(offset, index) => (repr.data.stream_copy(offset, &ctx)?, index),
         };
         (stream.obj_number(index)? == id.obj_number).then(|| stream.member_data(index))?
+    }
+
+    /// Where each object the file lists is, whether or not it can be read. `None` if an object
+    /// stream can't be read, as it may list others.
+    pub fn object_places(&self) -> Option<Vec<(ObjectIdentifier, ObjectPlace)>> {
+        let Inner::Some(r) = &self.0 else {
+            return None;
+        };
+        let map = r.map.get();
+        if map.has_unread_streams {
+            return None;
+        }
+
+        let mut streams = FxHashMap::default();
+        for (id, entry) in &map.xref_map {
+            if let EntryType::Normal(offset) = entry
+                && id.gen_number == 0
+            {
+                streams.insert(*offset, id.obj_number);
+            }
+        }
+        let place = |entry: &EntryType| match *entry {
+            EntryType::Normal(offset) => ObjectPlace::Offset(offset),
+            EntryType::ObjStream(stream, index) => ObjectPlace::Packed { stream, index },
+            EntryType::StreamCopy(offset, index) => match streams.get(&offset) {
+                Some(&stream) => ObjectPlace::Packed { stream, index },
+                None => ObjectPlace::Replaced,
+            },
+        };
+        let lost = map.lost.iter();
+        let lost = lost.filter(|(id, _)| !map.xref_map.contains_key(id));
+
+        Some(
+            map.xref_map
+                .iter()
+                .chain(lost)
+                .map(|(id, entry)| (*id, place(entry)))
+                .collect(),
+        )
     }
 
     pub(crate) fn objects(&self) -> impl IntoIterator<Item = Object<'_>> + '_ {
@@ -516,9 +555,11 @@ impl XRef {
         }
 
         let (mut map, _) = fallback_xref_map(r.data.get(), &r.password);
-        let listed = locked.xref_map.keys();
-        map.lost
-            .extend(listed.filter(|&id| !map.xref_map.contains_key(id)));
+        for (id, entry) in &locked.xref_map {
+            if !map.xref_map.contains_key(id) {
+                map.lost.entry(*id).or_insert(*entry);
+            }
+        }
         *locked = map;
     }
 
@@ -684,6 +725,22 @@ pub(crate) fn find_last_xref_pos(data: &[u8]) -> Option<usize> {
     finder.read_without_context::<i32>()?.try_into().ok()
 }
 
+/// Where an object is in the file.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ObjectPlace {
+    /// At this offset.
+    Offset(usize),
+    /// In the object stream of this number, at this index.
+    Packed {
+        /// The number of the object stream.
+        stream: u32,
+        /// The index of the object in it.
+        index: u32,
+    },
+    /// In an object stream whose number a later object took.
+    Replaced,
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum EntryType {
     Normal(usize),
@@ -699,8 +756,8 @@ type XrefMap = FxHashMap<ObjectIdentifier, EntryType>;
 struct MapRepr {
     xref_map: XrefMap,
     repaired: bool,
-    /// Objects that a repair found listed, but not in a form that can be read.
-    lost: BTreeSet<ObjectIdentifier>,
+    /// Objects that a repair found listed, but not in a form that can be read, and where.
+    lost: BTreeMap<ObjectIdentifier, EntryType>,
     has_unread_streams: bool,
 }
 
@@ -1480,6 +1537,20 @@ mod tests {
                     );
                     assert_eq!(xref.may_have_lost(id(9)), may_have_lost, "{case}");
                     assert!(!xref.may_have_lost(id(4)), "{case}");
+                    let places = xref.object_places();
+                    let place = places.map(|places| {
+                        let four = places.iter().find(|(object, _)| *object == id(4));
+                        four.unwrap().1
+                    });
+                    let expected = match (name, expected[1]) {
+                        ("undecodable", _) => None,
+                        (_, "4a") => Some(ObjectPlace::Replaced),
+                        _ => Some(ObjectPlace::Packed {
+                            stream: 5,
+                            index: 1,
+                        }),
+                    };
+                    assert_eq!(place, expected, "{case}");
                 }
             }
         }
@@ -1535,10 +1606,24 @@ mod tests {
         let xref = read(&xref_map);
         assert_eq!(lost(&xref), [5, 7, 8]);
         assert!(xref.is_rebuilt());
+        let mut places = xref.object_places().unwrap();
+        places.sort_by_key(|(id, _)| *id);
+        let packed = |index| ObjectPlace::Packed { stream: 3, index };
+        let expected = [
+            (id(1), ObjectPlace::Offset(offsets[0])),
+            (id(2), ObjectPlace::Offset(offsets[1])),
+            (id(3), ObjectPlace::Offset(offsets[2])),
+            (id(4), packed(0)),
+            (id(5), packed(1)),
+            (id(6), ObjectPlace::Offset(offsets[3])),
+            (id(7), ObjectPlace::Offset(offsets[4])),
+            (id(8), ObjectPlace::Offset(offsets[4])),
+        ];
+        assert_eq!(places, expected);
         // Without the table, only what the file itself shows.
         let data = pdf.clone().into_bytes().into();
         let (map, _) = fallback_xref_map(&data, b"");
-        assert_eq!(map.lost, BTreeSet::from([id(5), id(7)]));
+        assert!(map.lost.into_keys().eq([id(5), id(7)]));
     }
 
     #[test]
