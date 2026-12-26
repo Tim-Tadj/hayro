@@ -1,7 +1,7 @@
 //! Reading and querying the xref table of a PDF file.
 
 use crate::crypto::{DecryptionError, DecryptionTarget, Decryptor};
-use crate::data::Data;
+use crate::data::{Data, ObjectStreamKey};
 use crate::metadata::Metadata;
 use crate::object::Name;
 use crate::object::ObjectIdentifier;
@@ -46,24 +46,26 @@ pub(crate) fn root_xref(data: PdfData, password: &[u8]) -> Result<XRef, XRefErro
 
     XRef::new(
         data.clone(),
-        xref_map,
+        MapRepr {
+            xref_map,
+            ..MapRepr::default()
+        },
         XRefInput::TrailerDictData(trailer),
-        false,
         password,
     )
 }
 
 pub(crate) fn fallback(data: PdfData, password: &[u8]) -> Option<XRef> {
-    let (xref_map, xref_input) = fallback_xref_map(&data, password);
+    let (map, xref_input) = fallback_xref_map(&data, password);
 
     if let Some(xref_input) = xref_input {
-        XRef::new(data.clone(), xref_map, xref_input, true, password).ok()
+        XRef::new(data.clone(), map, xref_input, password).ok()
     } else {
         None
     }
 }
 
-fn fallback_xref_map<'a>(data: &'a PdfData, password: &[u8]) -> (XrefMap, Option<XRefInput<'a>>) {
+fn fallback_xref_map<'a>(data: &'a PdfData, password: &[u8]) -> (MapRepr, Option<XRefInput<'a>>) {
     fallback_xref_map_inner(data, ReaderContext::dummy(), true, password)
 }
 
@@ -72,14 +74,17 @@ fn fallback_xref_map_inner<'a>(
     mut dummy_ctx: ReaderContext<'a>,
     recurse: bool,
     password: &[u8],
-) -> (XrefMap, Option<XRefInput<'a>>) {
-    let mut xref_map = FxHashMap::default();
+) -> (MapRepr, Option<XRefInput<'a>>) {
+    let mut xref_map: XrefMap = FxHashMap::default();
+    let mut lost = BTreeSet::new();
+    let mut has_unread_streams = false;
+    let mut stream_ids = BTreeSet::new();
     let mut trailer_dicts = vec![];
     let mut root_ref = None;
 
     let mut r = Reader::new(data.as_ref());
 
-    let mut last_obj_num = None;
+    let mut last_obj = None;
 
     loop {
         let cur_pos = r.offset();
@@ -92,7 +97,7 @@ fn fallback_xref_map_inner<'a>(
                 cloned.skip_white_spaces_and_comments();
                 if cloned.skip::<Object<'_>>(false).is_some() {
                     xref_map.insert(obj_id, EntryType::Normal(cur_pos));
-                    last_obj_num = Some(obj_id);
+                    last_obj = Some((obj_id, cur_pos));
                     dummy_ctx.set_obj_number(obj_id);
                 }
             } else {
@@ -105,7 +110,8 @@ fn fallback_xref_map_inner<'a>(
                     { probe_dict(&mut probe_reader, &dummy_ctx, Some(b"<<"), b">>") }
             {
                 r = probe_reader;
-                if probe.has_root || probe.has_type {
+                let replaces_stream = last_obj.is_some_and(|(id, _)| stream_ids.contains(&id));
+                if probe.has_root || probe.has_type || replaces_stream {
                     let mut dict_reader = Reader::new(probe.data);
                     if let Some(dict) = dict_reader.read_with_context::<Dict<'_>>(&dummy_ctx) {
                         if probe.has_root && dict.contains_key(ROOT) {
@@ -116,33 +122,47 @@ fn fallback_xref_map_inner<'a>(
                             .get::<Name<'_>>(TYPE)
                             .is_some_and(|n| n.as_str() == "Catalog")
                         {
-                            root_ref = last_obj_num;
+                            root_ref = last_obj.map(|(id, _)| id);
                         }
 
-                        if dict.get::<Name<'_>>(TYPE).as_deref() == Some(b"ObjStm")
+                        let is_object_stream = dict.get::<Name<'_>>(TYPE).as_deref()
+                            == Some(b"ObjStm")
+                            || (replaces_stream
+                                && dict.contains_key(N)
+                                && dict.contains_key(FIRST));
+
+                        if is_object_stream
                             && {
                                 let mut after_dict = r.clone();
                                 after_dict.skip_white_spaces_and_comments();
                                 after_dict.forward_tag(b"stream").is_some()
                             }
-                            && let Some(stream) = old_r.read_indirect::<Stream<'_>>(&dummy_ctx)
-                            && let Some(last_obj_num) = last_obj_num
-                            && let Some(obj_stream) = ObjectStream::new(&stream)
+                            && let Some((stream_id, stream_pos)) = last_obj
                         {
-                            for (idx, (obj_num, range)) in obj_stream.members.iter().enumerate() {
-                                if range.is_none() {
+                            stream_ids.insert(stream_id);
+
+                            let obj_stream = old_r
+                                .read_indirect::<Stream<'_>>(&dummy_ctx)
+                                .and_then(|stream| ObjectStream::new(&stream));
+                            let members = obj_stream.as_ref().and_then(|s| s.members.as_ref());
+                            has_unread_streams |= members.is_none();
+
+                            for (idx, (obj_num, _)) in members.into_iter().flatten().enumerate() {
+                                let id = ObjectIdentifier::new(*obj_num, 0);
+                                if matches!(xref_map.get(&id), Some(EntryType::Normal(_))) {
                                     continue;
                                 }
 
-                                let id = ObjectIdentifier::new(*obj_num, 0);
-                                if xref_map
-                                    .get(&id)
-                                    .is_none_or(|e| !matches!(e, &EntryType::Normal(_)))
+                                // An earlier copy may still have what this one lost.
+                                if obj_stream
+                                    .as_ref()
+                                    .and_then(|s| s.get::<Object<'_>>(idx as u32, &dummy_ctx))
+                                    .is_some()
                                 {
-                                    xref_map.insert(
-                                        id,
-                                        EntryType::ObjStream(last_obj_num.obj_number, idx as u32),
-                                    );
+                                    xref_map
+                                        .insert(id, EntryType::StreamCopy(stream_pos, idx as u32));
+                                } else {
+                                    lost.insert(id);
                                 }
                             }
                         }
@@ -183,27 +203,16 @@ fn fallback_xref_map_inner<'a>(
                             trailer_dict = Some(dict);
                         }
                     }
-                    Some(EntryType::ObjStream(obj_num, idx)) => {
-                        if let Some(EntryType::Normal(offset)) =
-                            xref_map.get(&ObjectIdentifier::new(*obj_num, 0))
-                        {
-                            let mut reader = Reader::new(&data.as_ref()[*offset..]);
+                    Some(EntryType::StreamCopy(offset, idx)) => {
+                        let mut reader = Reader::new(&data.as_ref()[*offset..]);
 
-                            if let Some(stream) =
-                                reader.read_with_context::<IndirectObject<Stream<'_>>>(&dummy_ctx)
-                                && {
-                                    if let Some(object_stream) = ObjectStream::new(&stream.get())
-                                        && let Some(obj) =
-                                            object_stream.get::<Dict<'_>>(*idx, &dummy_ctx)
-                                    {
-                                        check(&obj)
-                                    } else {
-                                        false
-                                    }
-                                }
-                            {
-                                trailer_dict = Some(dict);
-                            }
+                        if let Some(stream) =
+                            reader.read_with_context::<IndirectObject<Stream<'_>>>(&dummy_ctx)
+                            && let Some(object_stream) = ObjectStream::new(&stream.get())
+                            && let Some(obj) = object_stream.get::<Dict<'_>>(*idx, &dummy_ctx)
+                            && check(&obj)
+                        {
+                            trailer_dict = Some(dict);
                         }
                     }
                     _ => {}
@@ -221,31 +230,31 @@ fn fallback_xref_map_inner<'a>(
         .as_ref()
         .is_some_and(|t| t.contains_key(ENCRYPT));
 
-    if has_encryption && recurse {
-        // Redo with a decrypting context to find objects in encrypted object streams.
-        if let Ok(xref) = XRef::new(
-            data.clone(),
-            xref_map.clone(),
-            XRefInput::TrailerDictData(trailer_dict.as_ref().map(|d| d.data()).unwrap()),
-            true,
-            password,
-        ) {
-            let ctx = ReaderContext::new(&xref, false);
-            let (patched_map, _) = fallback_xref_map_inner(data, ctx, false, password);
-            xref_map = patched_map;
-        }
+    let input = trailer_dict
+        .map(|d| XRefInput::TrailerDictData(d.data()))
+        .or(root_ref.map(XRefInput::RootRef));
+
+    let map = MapRepr {
+        xref_map,
+        repaired: true,
+        lost,
+        has_unread_streams,
+    };
+
+    if (has_encryption || has_unread_streams)
+        && recurse
+        && let Some(input) = input
+        // Redo with a context that decrypts and resolves references, to read the object streams
+        // that need it.
+        && let Ok(xref) = XRef::new(data.clone(), map.clone(), input, password)
+    {
+        let ctx = ReaderContext::new(&xref, false);
+        let (patched_map, _) = fallback_xref_map_inner(data, ctx, false, password);
+
+        return (patched_map, Some(input));
     }
 
-    if let Some(trailer_dict_data) = trailer_dict.map(|d| d.data()) {
-        (
-            xref_map,
-            Some(XRefInput::TrailerDictData(trailer_dict_data)),
-        )
-    } else if let Some(root_ref) = root_ref {
-        (xref_map, Some(XRefInput::RootRef(root_ref)))
-    } else {
-        (xref_map, None)
-    }
+    (map, input)
 }
 
 const DUMMY_XREF: XRef = XRef(Inner::Dummy);
@@ -257,9 +266,8 @@ pub struct XRef(Inner);
 impl XRef {
     fn new(
         data: PdfData,
-        xref_map: XrefMap,
+        map: MapRepr,
         input: XRefInput<'_>,
-        repaired: bool,
         password: &[u8],
     ) -> Result<Self, XRefError> {
         // The trailer can only be resolved once the xref exists.
@@ -267,7 +275,7 @@ impl XRef {
 
         let mut xref = Self(Inner::Some(Arc::new(SomeRepr {
             data: Arc::new(Data::new(data)),
-            map: Arc::new(RwLock::new(MapRepr { xref_map, repaired })),
+            map: Arc::new(RwLock::new(map)),
             decryptor: None,
             has_ocgs: false,
             metadata: Arc::new(Metadata::default()),
@@ -411,6 +419,21 @@ impl XRef {
         }
     }
 
+    /// Whether the object is missing but may be in the file: after the table was rebuilt, an
+    /// object stream lists it without giving it, or cannot be read at all.
+    pub fn may_have_lost(&self, id: ObjectIdentifier) -> bool {
+        match &self.0 {
+            Inner::Dummy => false,
+            Inner::Some(r) => {
+                let map = r.map.get();
+                // Object streams hold objects of generation 0 only.
+                id.gen_number == 0
+                    && !map.xref_map.contains_key(&id)
+                    && (map.has_unread_streams || map.lost.contains(&id))
+            }
+        }
+    }
+
     pub(crate) fn objects(&self) -> impl IntoIterator<Item = Object<'_>> + '_ {
         match &self.0 {
             Inner::Dummy => unimplemented!(),
@@ -422,6 +445,7 @@ impl XRef {
                     .map(|(id, e)| {
                         let offset = match e {
                             EntryType::Normal(o) => (*o, 0),
+                            EntryType::StreamCopy(o, index) => (*o, *index),
                             EntryType::ObjStream(id, index) => {
                                 if let Some(EntryType::Normal(offset)) =
                                     locked.xref_map.get(&ObjectIdentifier::new(*id, 0))
@@ -466,9 +490,8 @@ impl XRef {
             return;
         }
 
-        let (xref_map, _) = fallback_xref_map(r.data.get(), &r.password);
-        locked.xref_map = xref_map;
-        locked.repaired = true;
+        let (map, _) = fallback_xref_map(r.data.get(), &r.password);
+        *locked = map;
     }
 
     #[inline]
@@ -566,13 +589,40 @@ impl XRef {
 
                 ctx.parent_chain_push(id);
 
-                let object_stream = repr.data.object_stream(obj_stream_id, was_repaired, &ctx)?;
+                let object_stream = repr
+                    .data
+                    .object_stream(ObjectStreamKey::Number(obj_stram_gen_num), || {
+                        self.get_with(obj_stream_id, &ctx)
+                    });
+
+                // Reading the stream may have repaired the table.
+                if self.is_rebuilt() {
+                    return self.get_with(id, caller_ctx);
+                }
+
+                let object_stream = object_stream?;
 
                 if object_stream.obj_number(index) == Some(id.obj_number) {
                     return object_stream.get(index, &ctx);
                 }
 
                 self.repair_and_get(id, caller_ctx, was_repaired)
+            }
+            EntryType::StreamCopy(offset, index) => {
+                if ctx.parent_chain_contains(&id) {
+                    return None;
+                }
+
+                ctx.set_in_object_stream(false);
+                ctx.parent_chain_push(id);
+
+                repr.data
+                    .object_stream(ObjectStreamKey::Offset(offset), || {
+                        r.jump(offset);
+                        let stream = r.read_with_context::<IndirectObject<Stream<'_>>>(&ctx)?;
+                        Some(stream.get())
+                    })?
+                    .get(index, &ctx)
             }
         }
     }
@@ -615,15 +665,21 @@ pub(crate) fn find_last_xref_pos(data: &[u8]) -> Option<usize> {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum EntryType {
     Normal(usize),
+    /// The number of an object stream and the index in it, as the table of the file gives them.
     ObjStream(u32, u32),
+    /// The offset of one copy of an object stream and the index in it, as found by a repair.
+    StreamCopy(usize, u32),
 }
 
 type XrefMap = FxHashMap<ObjectIdentifier, EntryType>;
 
-#[derive(Debug)]
+#[derive(Debug, Default, Clone)]
 struct MapRepr {
     xref_map: XrefMap,
     repaired: bool,
+    /// Objects that a repair found listed in an object stream that could not give them.
+    lost: BTreeSet<ObjectIdentifier>,
+    has_unread_streams: bool,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -985,13 +1041,14 @@ fn get_decryptor(trailer_dict: &Dict<'_>, password: &[u8]) -> Result<Option<Decr
 
 pub(crate) struct ObjectStream {
     data: Vec<u8>,
-    members: Vec<(u32, Option<Range<usize>>)>,
+    /// `None` if the list of members cannot be read.
+    members: Option<Vec<(u32, Option<Range<usize>>)>>,
 }
 
 impl ObjectStream {
     pub(crate) fn new(stream: &Stream<'_>) -> Option<Self> {
         let data = stream.decoded_data().ok()?.into_owned();
-        let members = Self::read_members(stream, &data).unwrap_or_default();
+        let members = Self::read_members(stream, &data);
 
         Some(Self { data, members })
     }
@@ -1034,14 +1091,14 @@ impl ObjectStream {
     }
 
     fn obj_number(&self, index: u32) -> Option<u32> {
-        Some(self.members.get(index as usize)?.0)
+        Some(self.members.as_ref()?.get(index as usize)?.0)
     }
 
     fn get<'a, T>(&'a self, index: u32, ctx: &ReaderContext<'a>) -> Option<T>
     where
         T: ObjectLike<'a>,
     {
-        let range = self.members.get(index as usize)?.1.clone()?;
+        let range = self.members.as_ref()?.get(index as usize)?.1.clone()?;
         let mut r = Reader::new(&self.data[range]);
 
         let mut ctx = ctx.clone();
@@ -1190,14 +1247,139 @@ mod tests {
             ]
             .into_iter()
             .collect();
+            let map = MapRepr {
+                xref_map,
+                ..MapRepr::default()
+            };
             let input = XRefInput::TrailerDictData(trailer);
-            let xref = XRef::new(pdf.into_bytes().into(), xref_map, input, false, b"").unwrap();
+            let xref = XRef::new(pdf.into_bytes().into(), map, input, b"").unwrap();
 
             assert_eq!(xref.get::<u32>(id(3)), Some(before));
             assert_eq!(xref.get::<u32>(id(6)), Some(61));
             assert!(xref.is_rebuilt());
             assert_eq!(xref.get::<u32>(id(3)), Some(32));
             assert_eq!(xref.get::<u32>(id(4)), Some(42), "/N {count}");
+        }
+    }
+
+    #[test]
+    fn repair_keeps_what_the_later_copy_of_an_object_stream_cannot_give() {
+        let stream = |dict: &str, header: &str, body: &str| {
+            let (first, len) = (header.len(), header.len() + body.len());
+            format!("<< {dict} /First {first} /Length {len} >>\nstream\n{header}{body}\nendstream")
+        };
+        let typed = "/Type /ObjStm /N 2";
+        let early = stream(typed, "3 0 4 4 ", "(3a) (4a)");
+        // The later copy, what objects 3 and 4 then are, and whether object 9 may be lost.
+        let cases = [
+            (
+                "whole",
+                stream(typed, "3 0 4 4 ", "(3b) (4b)"),
+                ["3b", "4b"],
+                false,
+            ),
+            (
+                "without a type",
+                stream("/N 2", "3 0 4 4 ", "(3b) (4b)"),
+                ["3b", "4b"],
+                false,
+            ),
+            (
+                "without object 4",
+                stream("/Type /ObjStm /N 1", "3 0 ", "(3b)"),
+                ["3b", "4a"],
+                false,
+            ),
+            (
+                "cut short",
+                stream(typed, "3 0 4 4 ", "(3b) (4b"),
+                ["3b", "4a"],
+                false,
+            ),
+            (
+                "cut before object 4",
+                stream(typed, "3 0 4 4 ", "(3b)"),
+                ["3b", "4a"],
+                false,
+            ),
+            (
+                "not a stream",
+                "<< /Type /ObjStm /N 2 >>".into(),
+                ["3a", "4a"],
+                false,
+            ),
+            ("a number", "7".into(), ["3a", "4a"], false),
+            (
+                "undecodable",
+                stream(
+                    "/Type /ObjStm /N 2 /Filter /FlateDecode",
+                    "3 0 4 4 ",
+                    "(3b) (4b)",
+                ),
+                ["3a", "4a"],
+                true,
+            ),
+            (
+                "with object 9 cut short",
+                stream("/Type /ObjStm /N 3", "3 0 4 4 9 8 ", "(3b)(4b)(9b"),
+                ["3b", "4b"],
+                true,
+            ),
+        ];
+        for (name, later, expected, may_have_lost) in cases {
+            for read_first in [false, true] {
+                // The table finds the first copy, the later one, or neither.
+                for table in 0..3 {
+                    let mut pdf = "%PDF-1.7\n".to_string();
+                    let mut offsets = vec![];
+                    for (number, body) in [
+                        (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                        (2, "<< /Type /Pages /Kids [] /Count 0 >>"),
+                        (5, &early),
+                        (5, &later),
+                        (6, "61"),
+                    ] {
+                        offsets.push(pdf.len());
+                        pdf.push_str(&format!("{number} 0 obj\n{body}\nendobj\n"));
+                    }
+                    pdf.push_str("trailer\n<< /Root 1 0 R >>\n");
+
+                    let id = |number| ObjectIdentifier::new(number, 0);
+                    let map = MapRepr {
+                        xref_map: [
+                            (id(1), EntryType::Normal(offsets[0])),
+                            (id(2), EntryType::Normal(offsets[1])),
+                            (id(3), EntryType::ObjStream(5, 0)),
+                            (id(4), EntryType::ObjStream(5, 1)),
+                            (id(5), EntryType::Normal([offsets[2], offsets[3], 0][table])),
+                            (id(6), EntryType::Normal(offsets[4] + 1)),
+                        ]
+                        .into_iter()
+                        .collect(),
+                        ..MapRepr::default()
+                    };
+                    let input = XRefInput::TrailerDictData(b"<< /Root 1 0 R >>");
+                    let xref = XRef::new(pdf.into_bytes().into(), map, input, b"").unwrap();
+                    let read = |number| {
+                        let text = xref.get::<object::String<'_>>(id(number))?;
+                        Some(core::str::from_utf8(&text).unwrap().to_string())
+                    };
+
+                    if read_first {
+                        let _ = (read(3), read(4));
+                    }
+                    assert_eq!(xref.get::<u32>(id(6)), Some(61));
+                    assert!(xref.is_rebuilt());
+                    let case = format!("{name}, table {table}, read first: {read_first}");
+                    assert_eq!(
+                        [read(3), read(4)],
+                        expected.map(|t| Some(t.into())),
+                        "{case}"
+                    );
+                    assert_eq!(xref.may_have_lost(id(9)), may_have_lost, "{case}");
+                    assert!(!xref.may_have_lost(id(4)), "{case}");
+                }
+            }
         }
     }
 

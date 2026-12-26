@@ -1,6 +1,4 @@
-use crate::object::ObjectIdentifier;
 use crate::object::Stream;
-use crate::reader::ReaderContext;
 use crate::sync::FxHashMap;
 use crate::sync::{Arc, Mutex, MutexExt};
 use crate::util::SegmentList;
@@ -56,8 +54,15 @@ pub(crate) struct Data {
     data: PdfData,
     // 32 segments are more than enough as we can't have more objects than this.
     object_streams: SegmentList<ObjectStream, 32>,
-    // Keyed by whether the xref was repaired too, as that may change what a stream holds.
-    map: Mutex<FxHashMap<(ObjectIdentifier, bool), usize>>,
+    map: Mutex<FxHashMap<ObjectStreamKey, usize>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ObjectStreamKey {
+    /// The number of the stream in the table of the file.
+    Number(u32),
+    /// The offset of the stream, once the table was repaired.
+    Offset(usize),
 }
 
 impl Debug for Data {
@@ -79,20 +84,17 @@ impl Data {
         &self.data
     }
 
-    pub(crate) fn object_stream(
+    pub(crate) fn object_stream<'a>(
         &self,
-        id: ObjectIdentifier,
-        was_repaired: bool,
-        ctx: &ReaderContext<'_>,
+        key: ObjectStreamKey,
+        read: impl FnOnce() -> Option<Stream<'a>>,
     ) -> Option<&ObjectStream> {
-        let key = (id, was_repaired);
         if let Some(&idx) = self.map.get().get(&key) {
             return self.object_streams.get(idx);
         }
 
         // Decoding may resolve other objects, so do it without holding the cache lock.
-        let stream = ctx.xref().get_with::<Stream<'_>>(id, ctx)?;
-        let object_stream = ObjectStream::new(&stream)?;
+        let object_stream = ObjectStream::new(&read()?)?;
 
         let mut locked = self.map.get();
         if let Some(&idx) = locked.get(&key) {
