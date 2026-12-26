@@ -280,6 +280,8 @@ startxref
                 "fuse {fuse}"
             );
             assert!(pdf.xref().is_rebuilt());
+            assert!(pdf.xref().contains(damaged));
+            assert!(!pdf.xref().contains(ObjectIdentifier::new(9, 0)));
         }
         assert!(panicked > 1, "no read failed inside the repair");
     }
