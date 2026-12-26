@@ -1135,20 +1135,26 @@ impl ObjectStream {
 
 /// Whether `data` starts with a reference or closes an array it didn't open.
 fn may_continue_array(data: &[u8]) -> bool {
+    const MAX_UNCLOSED: usize = 16;
+
     let mut r = Reader::new(data);
     if r.skip::<ObjRef>(false).is_some() {
         return true;
     }
     let mut depth = 0_usize;
+    let mut unclosed = 0_usize;
     loop {
         r.skip_white_spaces_and_comments();
         if r.peek_byte() == Some(b'(') {
             if r.skip::<object::String<'_>>(false).is_some() {
                 continue;
             }
-            // Trying every later string would be quadratic, so count each `]` left as a real one.
-            let rest = r.tail().unwrap_or_default();
-            return rest.iter().filter(|&&b| b == b']').count() > depth;
+            // Trying every later string would be quadratic, so past the limit count each `]` left.
+            unclosed += 1;
+            if unclosed > MAX_UNCLOSED {
+                let rest = r.tail().unwrap_or_default();
+                return rest.iter().filter(|&&b| b == b']').count() > depth;
+            }
         }
         match r.read_byte() {
             Some(b'[') => depth += 1,
@@ -1234,6 +1240,7 @@ mod tests {
     #[test]
     fn object_stream_member_data() {
         let unclosed = format!("[1] {}", "(".repeat(1_000_000));
+        let many_unclosed = format!("[1] {}2]", "(".repeat(1_000_000));
         for (count, header, body, expected) in [
             (1, "1 0 ", "[1] 2]", Some("[1] 2]")),
             (2, "1 0 2 7 ", "[1] 2] <<>>", Some("[1] 2] ")),
@@ -1247,7 +1254,10 @@ mod tests {
             (2, "1 0 2 3 ", "[1] ( ([) 2]", None),
             (2, "1 0 2 3 ", "[1] ( (%) 2]", None),
             (2, "1 0 2 3 ", "[1] [(2]", Some("[1]")),
+            (2, "1 0 2 3 ", "[1] << /A (a ( b) /B [2] >>", Some("[1]")),
+            (2, "1 0 2 3 ", "[1] << /A [2] /B (a /C [3] >>", Some("[1]")),
             (2, "1 0 2 3 ", unclosed.as_str(), Some("[1]")),
+            (2, "1 0 2 3 ", many_unclosed.as_str(), None),
         ] {
             let objects = object_stream(count, header, body);
             assert_eq!(
