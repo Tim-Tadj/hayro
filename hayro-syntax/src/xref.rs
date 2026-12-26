@@ -411,6 +411,14 @@ impl XRef {
         }
     }
 
+    /// Whether the table has an entry for `id`, readable or not.
+    pub fn contains(&self, id: ObjectIdentifier) -> bool {
+        match &self.0 {
+            Inner::Dummy => false,
+            Inner::Some(r) => r.map.get().xref_map.contains_key(&id),
+        }
+    }
+
     /// The bytes of an object in an object stream, unless the next object's offset is damaged or
     /// its bytes could be the rest of an array in this one.
     pub fn packed_object_data(&self, id: ObjectIdentifier) -> Option<&[u8]> {
