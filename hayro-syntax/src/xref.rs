@@ -241,6 +241,7 @@ fn fallback_xref_map_inner<'a>(
         repaired: true,
         lost,
         has_unread_streams,
+        ..MapRepr::default()
     };
 
     if (has_encryption || has_unread_streams)
@@ -257,6 +258,10 @@ fn fallback_xref_map_inner<'a>(
     }
 
     (map, input)
+}
+
+fn header_at(data: &[u8], offset: usize) -> Option<ObjectIdentifier> {
+    Reader::new(data.get(offset..)?).read_without_context()
 }
 
 const DUMMY_XREF: XRef = XRef(Inner::Dummy);
@@ -498,6 +503,60 @@ impl XRef {
         )
     }
 
+    /// Whether a repair of the table gave the object other bytes than it had before.
+    pub fn is_replaced(&self, id: ObjectIdentifier) -> bool {
+        let Inner::Some(repr) = &self.0 else {
+            return false;
+        };
+        let moved = {
+            let map = repr.map.get();
+            map.before.get(&id) != map.xref_map.get(&id)
+        };
+        moved
+            && self
+                .before_repair(id)
+                .is_some_and(|(_, object)| self.get::<Object<'_>>(id) != Some(object))
+    }
+
+    /// Where the object was before a repair of the table, if it can be read there.
+    pub fn place_before_repair(&self, id: ObjectIdentifier) -> Option<ObjectPlace> {
+        self.before_repair(id).map(|(place, _)| place)
+    }
+
+    fn before_repair(&self, id: ObjectIdentifier) -> Option<(ObjectPlace, Object<'_>)> {
+        let Inner::Some(repr) = &self.0 else {
+            return None;
+        };
+        let read = |offset: usize, id: ObjectIdentifier| {
+            let mut r = Reader::new(repr.data.get().as_ref().get(offset..)?);
+            let ctx = ReaderContext::new(self, false);
+            let object = r.read_with_context::<IndirectObject<Object<'_>>>(&ctx)?;
+            (object.id() == &id).then(|| object.get())
+        };
+        let entry = |id| repr.map.get().before.get(&id).copied();
+
+        match entry(id)? {
+            EntryType::Normal(offset) => Some((ObjectPlace::Offset(offset), read(offset, id)?)),
+            EntryType::ObjStream(stream, index) => {
+                let stream_id = ObjectIdentifier::new(stream, 0);
+                let Some(EntryType::Normal(offset)) = entry(stream_id) else {
+                    return None;
+                };
+                let Object::Stream(_) = read(offset, stream_id)? else {
+                    return None;
+                };
+                let mut ctx = ReaderContext::new(self, false);
+                ctx.set_obj_number(id);
+                ctx.parent_chain_push(id);
+                let members = repr.data.stream_copy(offset, &ctx)?;
+                let object = members.get(index, &ctx)?;
+                (members.obj_number(index)? == id.obj_number)
+                    .then_some((ObjectPlace::Packed { stream, index }, object))
+            }
+            EntryType::StreamCopy(..) => None,
+        }
+    }
+
     pub(crate) fn objects(&self) -> impl IntoIterator<Item = Object<'_>> + '_ {
         match &self.0 {
             Inner::Dummy => unimplemented!(),
@@ -554,12 +613,35 @@ impl XRef {
             return;
         }
 
+        let data = r.data.get().as_ref();
         let (mut map, _) = fallback_xref_map(r.data.get(), &r.password);
         for (id, entry) in &locked.xref_map {
+            // A header with the number of an object that the table has elsewhere is a wrong one.
+            if let EntryType::Normal(offset) = entry
+                && let Some(header) = header_at(data, *offset)
+                && header != *id
+                && let Some(own @ EntryType::Normal(place)) = locked.xref_map.get(&header)
+                && place != offset
+                && header_at(data, *place) == Some(header)
+                && [offset, place].into_iter().all(|at| {
+                    let mut r = Reader::new(&data[*at..]);
+                    r.skip::<IndirectObject<Object<'_>>>(false).is_some()
+                })
+            {
+                if map.xref_map.get(&header) == Some(entry) {
+                    map.xref_map.insert(header, *own);
+                }
+                // The key of an encrypted object depends on its number.
+                if r.decryptor.is_none() && !map.xref_map.contains_key(id) {
+                    map.xref_map.insert(*id, *entry);
+                    map.misnumbered.insert(*offset);
+                }
+            }
             if !map.xref_map.contains_key(id) {
                 map.lost.entry(*id).or_insert(*entry);
             }
         }
+        map.before = core::mem::take(&mut locked.xref_map);
         *locked = map;
     }
 
@@ -613,9 +695,12 @@ impl XRef {
         };
 
         // The flag must describe the map this entry came from.
-        let (entry, was_repaired) = {
+        let (entry, was_repaired, is_misnumbered) = {
             let locked = repr.map.get();
-            (*locked.xref_map.get(&id)?, locked.repaired)
+            let entry = *locked.xref_map.get(&id)?;
+            let is_misnumbered =
+                matches!(&entry, EntryType::Normal(at) if locked.misnumbered.contains(at));
+            (entry, locked.repaired, is_misnumbered)
         };
 
         let mut r = Reader::new(repr.data.get().as_ref());
@@ -630,7 +715,7 @@ impl XRef {
                 r.jump(offset);
 
                 if let Some(object) = r.read_with_context::<IndirectObject<T>>(&ctx) {
-                    if object.id() == &id {
+                    if object.id() == &id || is_misnumbered {
                         return Some(object.get());
                     }
                 } else {
@@ -759,6 +844,10 @@ struct MapRepr {
     /// Objects that a repair found listed, but not in a form that can be read, and where.
     lost: BTreeMap<ObjectIdentifier, EntryType>,
     has_unread_streams: bool,
+    /// Offsets where a repair kept an object whose header has the number of another.
+    misnumbered: BTreeSet<usize>,
+    /// The table from before the repair.
+    before: XrefMap,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -1554,6 +1643,136 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_repair_goes_by_the_table_where_a_header_has_the_number_of_another_object() {
+        // Object 4 is written under the header of object 3.
+        for (name, first, wrong_first, read) in [
+            ("a later header", "3 0 obj\n31\nendobj\n", false, [31, 41]),
+            ("an earlier header", "3 0 obj\n31\nendobj\n", true, [31, 41]),
+            (
+                "object 3 is damaged",
+                "3 x obj\n31\nendobj\n",
+                false,
+                [41, 0],
+            ),
+        ] {
+            let mislabelled = "3 0 obj\n41\nendobj\n";
+            let (a, b) = if wrong_first {
+                (mislabelled, first)
+            } else {
+                (first, mislabelled)
+            };
+            let mut pdf = "%PDF-1.7\n".to_string();
+            let mut offsets = vec![];
+            for object in [
+                "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n",
+                a,
+                b,
+                "6 0 obj\n61\nendobj\n",
+            ] {
+                offsets.push(pdf.len());
+                pdf.push_str(object);
+            }
+            let (three, four) = if wrong_first { (3, 2) } else { (2, 3) };
+            let xref = damaged(
+                pdf,
+                [
+                    (1, EntryType::Normal(offsets[0])),
+                    (2, EntryType::Normal(offsets[1])),
+                    (3, EntryType::Normal(offsets[three])),
+                    (4, EntryType::Normal(offsets[four])),
+                    (6, EntryType::Normal(offsets[4] + 1)),
+                ],
+            );
+            let id = |number| ObjectIdentifier::new(number, 0);
+
+            assert_eq!(xref.get::<u32>(id(6)), Some(61));
+            assert!(xref.is_rebuilt());
+            let found = [3, 4].map(|number| xref.get::<u32>(id(number)).unwrap_or(0));
+            assert_eq!(found, read, "{name}");
+            assert!(
+                !xref.is_replaced(id(3)) && !xref.is_replaced(id(4)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repair_tells_which_objects_have_other_bytes_and_where_they_were() {
+        let packed = |body: &str| {
+            format!(
+                "5 0 obj\n<< /Type /ObjStm /N 2 /First 8 /Length {} >>\nstream\n7 0 8 3 {body}\n\
+                 endstream\nendobj\n",
+                8 + body.len()
+            )
+        };
+        let mut pdf = "%PDF-1.7\n".to_string();
+        let mut offsets = vec![];
+        for object in [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n",
+            "3 0 obj\n[1]\nendobj\n",
+            "4 0 obj\n[1]\nendobj\n",
+            &packed("71 81"),
+            "9 x obj\n90\nendobj\n",
+            "6 0 obj\n61\nendobj\n",
+            "3 0 obj\n[2]\nendobj\n",
+            "4 0 obj\n[1]\nendobj\n",
+            &packed("72 81"),
+            "9 0 obj\n91\nendobj\n",
+        ] {
+            offsets.push(pdf.len());
+            pdf.push_str(object);
+        }
+        let xref = damaged(
+            pdf,
+            [
+                (1, EntryType::Normal(offsets[0])),
+                (2, EntryType::Normal(offsets[1])),
+                (3, EntryType::Normal(offsets[2])),
+                (4, EntryType::Normal(offsets[3])),
+                (5, EntryType::Normal(offsets[4])),
+                (6, EntryType::Normal(offsets[6] + 1)),
+                (7, EntryType::ObjStream(5, 0)),
+                (8, EntryType::ObjStream(5, 1)),
+                (9, EntryType::Normal(offsets[5])),
+            ],
+        );
+        let id = |number| ObjectIdentifier::new(number, 0);
+        let replaced = || (1..10).filter(|number| xref.is_replaced(id(*number)));
+        assert_eq!(replaced().next(), None);
+
+        assert_eq!(xref.get::<u32>(id(6)), Some(61));
+        assert!(xref.is_rebuilt());
+        assert_eq!(replaced().collect::<Vec<_>>(), [3, 5, 7]);
+        let packed = |index| Some(ObjectPlace::Packed { stream: 5, index });
+        assert_eq!(
+            [3, 4, 5, 6, 7, 8, 9].map(|number| xref.place_before_repair(id(number))),
+            [
+                Some(ObjectPlace::Offset(offsets[2])),
+                Some(ObjectPlace::Offset(offsets[3])),
+                Some(ObjectPlace::Offset(offsets[4])),
+                None,
+                packed(0),
+                packed(1),
+                None,
+            ]
+        );
+    }
+
+    fn damaged<const N: usize>(pdf: String, entries: [(u32, EntryType); N]) -> XRef {
+        let map = MapRepr {
+            xref_map: entries
+                .into_iter()
+                .map(|(number, entry)| (ObjectIdentifier::new(number, 0), entry))
+                .collect(),
+            ..MapRepr::default()
+        };
+        let input = XRefInput::TrailerDictData(b"<< /Root 1 0 R >>");
+        XRef::new(pdf.into_bytes().into(), map, input, b"").unwrap()
     }
 
     #[test]
