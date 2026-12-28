@@ -654,8 +654,11 @@ impl XRef {
                     return None;
                 };
                 let header = header_at(data, offset)?;
-                (header != *id && has_object(offset, header))
-                    .then(|| Some((*id, offset, header, own_copy(header)?)))?
+                if header == *id || !has_object(offset, header) {
+                    return None;
+                }
+                let own = own_copy(header).filter(|own| own != entry)?;
+                Some((*id, offset, header, own))
             })
             .collect::<Vec<_>>();
         drop(repaired);
@@ -1684,6 +1687,7 @@ mod tests {
     fn a_repair_goes_by_the_table_where_a_header_has_the_number_of_another_object() {
         // Object 4 is written under the header of object 3.
         let (sound, broken) = ("3 0 obj\n31\nendobj\n", "3 x obj\n31\nendobj\n");
+        const LISTED_TWICE: &str = "the table has object 4 at object 3";
         let copy = "4 0 obj\n42\nendobj\n";
         let packed = "5 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 6 >>\nstream\n3 0 31\n\
                       endstream\nendobj\n";
@@ -1695,6 +1699,7 @@ mod tests {
             ("a later header, packed", packed, false, "", [31, 41]),
             ("an earlier header, packed", packed, true, "", [31, 41]),
             ("packed, object 4 elsewhere", packed, false, copy, [31, 42]),
+            (LISTED_TWICE, sound, true, "", [31, 0]),
         ] {
             let mislabelled = "3 0 obj\n41\nendobj\n";
             let (a, b) = if wrong_first {
@@ -1726,6 +1731,9 @@ mod tests {
             if first == packed {
                 entries[2].1 = EntryType::ObjStream(5, 0);
                 entries.push((5, EntryType::Normal(offsets[three])));
+            }
+            if name == LISTED_TWICE {
+                entries[3].1 = entries[2].1;
             }
             let xref = damaged(pdf, entries);
             let id = |number| ObjectIdentifier::new(number, 0);
