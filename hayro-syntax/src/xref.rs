@@ -1029,7 +1029,6 @@ struct Budget {
     work: Option<u64>,
     /// Bytes that one table may unpack to.
     table: usize,
-    /// The highest object number.
     objects: usize,
 }
 
@@ -1044,6 +1043,8 @@ impl Budget {
     /// The same number of objects in rows of 32 bytes.
     const MAX_TABLE: usize = 256 << 20;
     const OBJECTS: usize = 1 << 20;
+    /// The highest object number that the specification allows.
+    const NUMBER: usize = 8_388_607;
     /// What a row costs at least, as the time to read one hardly depends on its length.
     const ROW: u64 = 16;
 
@@ -1096,7 +1097,7 @@ impl<'a> Listed<'a> {
     /// Lists an object, unless its number already has a row, whatever the generation.
     fn add(&mut self, id: ObjectIdentifier, entry: EntryType, budget: &mut Budget) -> Option<()> {
         let number = id.obj_number as usize;
-        if number > budget.objects {
+        if number > budget.objects.max(Budget::NUMBER) {
             budget.work = None;
             return None;
         }
@@ -1109,7 +1110,10 @@ impl<'a> Listed<'a> {
             self.numbers[word] |= bit;
             self.map.insert(id, entry);
         }
-        Some(())
+        if self.map.len() > budget.objects {
+            budget.work = None;
+        }
+        budget.work.map(drop)
     }
 }
 
@@ -2511,6 +2515,21 @@ mod tests {
     }
 
     #[test]
+    fn a_small_file_can_have_any_object_number_that_the_specification_allows() {
+        for number in [2_000_000, Budget::NUMBER, Budget::NUMBER + 1] {
+            let (mut pdf, mut entries) = start();
+            entries.push(put(&mut pdf, number, 50));
+            let newest = put_table(&mut pdf, &entries, "");
+            let read = root_xref(end(pdf, newest), b"");
+            if number > Budget::NUMBER {
+                assert!(matches!(read, Err(XRefError::TooLarge)), "{number}");
+            } else {
+                assert_eq!(numbers(&read.unwrap(), [number as u32]), [Some(50)]);
+            }
+        }
+    }
+
+    #[test]
     fn a_stream_that_is_both_named_by_a_table_and_before_it_is_read_once() {
         let (mut pdf, mut entries) = start();
         entries.push(put(&mut pdf, 5, 50));
@@ -2616,16 +2635,11 @@ mod tests {
         };
 
         let one = "/W [1 4 2] /Index [0 1]";
-        let far = "/W [1 4 2] /Index [4294967295 1]";
         let huge = zeros(Budget::TABLE + 1);
         let twice = "[/FlateDecode /FlateDecode]";
         for (name, pdf) in [
             ("one table", chain(&huge, "/FlateDecode", one, 1)),
             ("packed twice", chain(&deflated(&huge), twice, one, 1)),
-            (
-                "a number",
-                chain(&deflated(&[1; 7]), "/FlateDecode", far, 1),
-            ),
             ("more objects than fit in the file", {
                 let (mut pdf, _) = start();
                 pdf.resize(4 << 20, b' ');
