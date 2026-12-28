@@ -1029,13 +1029,14 @@ struct Budget {
     work: Option<u64>,
     /// Bytes that one table may unpack to.
     table: usize,
+    /// The highest object number.
     objects: usize,
 }
 
 impl Budget {
     const PER_BYTE: usize = 16;
-    /// Clears a table of 100,000 objects that each of 1,000 updates repeats, which is 800 MB of
-    /// rows and can be in a file of 3 MB.
+    /// Clears a table of 100,000 objects that each of 1,000 updates repeats, which costs 1.7 GB
+    /// and can be in a file of 3 MB.
     const WORK: u64 = 2 << 30;
     /// The most objects that the specification allows, in the usual rows of 7 bytes and a
     /// predictor.
@@ -1043,14 +1044,16 @@ impl Budget {
     /// The same number of objects in rows of 32 bytes.
     const MAX_TABLE: usize = 256 << 20;
     const OBJECTS: usize = 1 << 20;
+    /// What a row costs at least, as the time to read one hardly depends on its length.
+    const ROW: u64 = 16;
 
     fn new(len: usize) -> Self {
         let scaled = len.saturating_mul(Self::PER_BYTE);
         Self {
             work: Some(Self::WORK.max(scaled as u64)),
             table: scaled.clamp(Self::TABLE, Self::MAX_TABLE),
-            // Even packed, an object takes about 4 bytes.
-            objects: len.max(Self::OBJECTS),
+            // Even packed, an object takes more than 3 bytes.
+            objects: (len / 3).max(Self::OBJECTS),
         }
     }
 
@@ -1073,18 +1076,40 @@ impl Budget {
             Err(_) => None,
         }
     }
+}
 
-    fn insert(
-        &mut self,
-        xref_map: &mut XrefMap,
-        id: ObjectIdentifier,
-        entry: EntryType,
-    ) -> Option<()> {
-        xref_map.insert(id, entry);
-        if xref_map.len() > self.objects {
-            self.work = None;
+/// The objects that the tables list, for tables read from the newest to the oldest.
+struct Listed<'a> {
+    map: &'a mut XrefMap,
+    /// A bit for each object number that has its row.
+    numbers: Vec<u64>,
+}
+
+impl<'a> Listed<'a> {
+    fn new(map: &'a mut XrefMap) -> Self {
+        Self {
+            map,
+            numbers: vec![],
         }
-        self.work.map(drop)
+    }
+
+    /// Lists an object, unless its number already has a row, whatever the generation.
+    fn add(&mut self, id: ObjectIdentifier, entry: EntryType, budget: &mut Budget) -> Option<()> {
+        let number = id.obj_number as usize;
+        if number > budget.objects {
+            budget.work = None;
+            return None;
+        }
+
+        let (word, bit) = (number / 64, 1 << (number % 64));
+        if word >= self.numbers.len() {
+            self.numbers.resize(word + 1, 0);
+        }
+        if self.numbers[word] & bit == 0 {
+            self.numbers[word] |= bit;
+            self.map.insert(id, entry);
+        }
+        Some(())
     }
 }
 
@@ -1109,7 +1134,7 @@ fn populate_xref_chain<'a>(
 ) -> Option<&'a [u8]> {
     let mut newest = None;
     let mut chain = BTreeSet::new();
-    let mut listed = BTreeSet::new();
+    let mut found = BTreeSet::new();
     let mut sections = vec![];
     let mut next = Some(pos);
 
@@ -1120,7 +1145,7 @@ fn populate_xref_chain<'a>(
         }
         let (trailer, is_stream) = read_section(data, start, budget)?;
         newest.get_or_insert(trailer.data());
-        if listed.insert(start) {
+        if found.insert(start) {
             sections.push(start);
         }
 
@@ -1128,20 +1153,21 @@ fn populate_xref_chain<'a>(
         // no meaning.
         if !is_stream && let Some(pos) = position(&trailer, XREF_STM)? {
             let start = section_start(data, pos, budget)?;
-            if listed.insert(start) {
+            if found.insert(start) {
                 sections.push(start);
             }
         }
         next = position(&trailer, PREV)?;
     }
 
-    for start in sections.into_iter().rev() {
+    let mut listed = Listed::new(xref_map);
+    for start in sections {
         let mut reader = Reader::new(data);
         reader.jump(start);
         if is_xref_stream(&reader) {
-            populate_from_xref_stream(&mut reader, xref_map, budget)?;
+            populate_from_xref_stream(&mut reader, &mut listed, budget)?;
         } else {
-            populate_from_xref_table(&mut reader, xref_map, budget)?;
+            populate_from_xref_table(&mut reader, &mut listed, budget)?;
         }
     }
 
@@ -1206,7 +1232,7 @@ impl Readable<'_> for SubsectionHeader {
 
 fn populate_from_xref_table(
     reader: &mut Reader<'_>,
-    insert_map: &mut XrefMap,
+    listed: &mut Listed<'_>,
     budget: &mut Budget,
 ) -> Option<()> {
     reader.forward_tag(b"xref")?;
@@ -1224,10 +1250,10 @@ fn populate_from_xref_table(
 
             // Entries beyond `Size` are not ignored.
             if entry.used {
-                budget.insert(
-                    insert_map,
+                listed.add(
                     ObjectIdentifier::new(obj_number, entry.gen_number),
                     EntryType::Normal(entry.offset),
+                    budget,
                 )?;
             }
         }
@@ -1238,7 +1264,7 @@ fn populate_from_xref_table(
 
 fn populate_from_xref_stream(
     reader: &mut Reader<'_>,
-    insert_map: &mut XrefMap,
+    listed: &mut Listed<'_>,
     budget: &mut Budget,
 ) -> Option<()> {
     let stream = reader
@@ -1267,7 +1293,7 @@ fn populate_from_xref_stream(
                 f1_len,
                 f2_len,
                 f3_len,
-                insert_map,
+                listed,
                 budget,
             )?;
         }
@@ -1279,7 +1305,7 @@ fn populate_from_xref_stream(
             f1_len,
             f2_len,
             f3_len,
-            insert_map,
+            listed,
             budget,
         )?;
     }
@@ -1314,10 +1340,14 @@ fn xref_stream_subsection<'a>(
     f1_len: u8,
     f2_len: u8,
     f3_len: u8,
-    insert_map: &mut XrefMap,
+    listed: &mut Listed<'_>,
     budget: &mut Budget,
 ) -> Option<()> {
+    let row_len = u64::from(f1_len) + u64::from(f2_len) + u64::from(f3_len);
+
     for i in 0..num_elements {
+        budget.take(Budget::ROW.saturating_sub(row_len))?;
+
         let f_type = if f1_len == 0 {
             1
         } else {
@@ -1346,10 +1376,10 @@ fn xref_stream_subsection<'a>(
                     0
                 };
 
-                budget.insert(
-                    insert_map,
+                listed.add(
                     ObjectIdentifier::new(obj_number, gen_number as i32),
                     EntryType::Normal(offset as usize),
+                    budget,
                 )?;
             }
             2 => {
@@ -1365,10 +1395,10 @@ fn xref_stream_subsection<'a>(
                     0
                 };
 
-                budget.insert(
-                    insert_map,
+                listed.add(
                     ObjectIdentifier::new(obj_number, gen_number),
                     EntryType::ObjStream(obj_stream_number, index),
+                    budget,
                 )?;
             }
             _ => {
@@ -2256,8 +2286,8 @@ mod tests {
 
     #[test]
     fn xref_stream_subsection_rejects_overflowing_object_number() {
-        let data = [1, 0, 1, 0];
-        let mut xref_map = FxHashMap::default();
+        let data = [0, 0, 1, 0];
+        let mut budget = Budget::new(0);
         let result = xref_stream_subsection(
             &mut Reader::new(&data),
             u32::MAX,
@@ -2265,11 +2295,10 @@ mod tests {
             1,
             1,
             0,
-            &mut xref_map,
-            &mut Budget::new(0),
+            &mut Listed::new(&mut XrefMap::default()),
+            &mut budget,
         );
-        assert!(result.is_none());
-        assert!(xref_map.contains_key(&ObjectIdentifier::new(u32::MAX, 0)));
+        assert!(result.is_none() && budget.work.is_some());
     }
 
     /// Adds an object and returns its number and place.
@@ -2393,16 +2422,16 @@ mod tests {
         for (name, shared) in [("a stream for each", false), ("one stream for both", true)] {
             let (mut pdf, mut entries) = start();
             entries.extend([5, 6].map(|n| put(&mut pdf, n, n * 10)));
-            // Object 7 is free here, for readers that don't know xref streams.
             let oldest = put_table(&mut pdf, &entries, "");
-            let at = findr_needle(&pdf, b"trailer").unwrap();
-            pdf.splice(at..at, *b"7 1\n0000000000 65535 f \n");
 
             let hidden = [5, 6, 7].map(|n| put(&mut pdf, n, n * 10 + 1));
             let stream = put_stream(&mut pdf, &hidden, "");
             let own = [put(&mut pdf, 5, 52)];
             let more = format!("/XRefStm {stream} /Prev {oldest}");
             let older = put_table(&mut pdf, &own, &more);
+            // The table frees what its stream holds, for readers that don't know xref streams.
+            let at = findr_needle(&pdf, b"trailer").unwrap();
+            pdf.splice(at..at, *b"6 2\n0000000000 65535 f \n0000000000 65535 f \n");
 
             let stream = if shared {
                 stream
@@ -2427,6 +2456,61 @@ mod tests {
     }
 
     #[test]
+    fn the_first_row_of_the_newest_table_with_a_number_has_its_object() {
+        for (name, tables, expected) in [
+            (
+                "a higher generation",
+                vec![vec![0], vec![1]],
+                [None, Some(1)],
+            ),
+            (
+                "a lower generation",
+                vec![vec![1], vec![0]],
+                [Some(1), None],
+            ),
+            ("twice in a table", vec![vec![0, 0]], [Some(0), None]),
+            ("two in a table", vec![vec![0, 1]], [Some(0), None]),
+        ] {
+            for is_stream in [false, true] {
+                let (mut pdf, entries) = start();
+                let mut newest = put_table(&mut pdf, &entries, "");
+                let mut copy = 0;
+                for generations in &tables {
+                    let more = format!("/Prev {newest}");
+                    let mut table = String::new();
+                    let mut stream = vec![];
+                    for generation in generations {
+                        let at = pdf.len();
+                        pdf.extend(format!("5 {generation} obj\n{copy}\nendobj\n").bytes());
+                        copy += 1;
+                        table += &format!("5 1\n{at:010} {generation:05} n \n");
+                        stream.push(1);
+                        stream.extend((at as u32).to_be_bytes());
+                        stream.extend((*generation as u16).to_be_bytes());
+                    }
+                    newest = pdf.len();
+                    pdf.extend(if is_stream {
+                        let rows =
+                            format!("/W [1 4 2] /Index [{}]", "5 1 ".repeat(generations.len()));
+                        packed(&rows, "/FlateDecode", &more, &deflated(&stream))
+                    } else {
+                        format!("xref\n{table}trailer\n<< /Size 10 /Root 1 0 R {more} >>\n").into()
+                    });
+                }
+                let xref = root_xref(end(pdf, newest), b"").unwrap();
+                let read = [0, 1]
+                    .map(|generation| xref.get::<usize>(ObjectIdentifier::new(5, generation)));
+                assert_eq!(read, expected, "{name}, stream: {is_stream}");
+                assert_eq!(
+                    numbers(&xref, [4]),
+                    [Some(40)],
+                    "{name}, stream: {is_stream}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_stream_that_is_both_named_by_a_table_and_before_it_is_read_once() {
         let (mut pdf, mut entries) = start();
         entries.push(put(&mut pdf, 5, 50));
@@ -2442,9 +2526,9 @@ mod tests {
     }
 
     /// A stream with `data` packed, and `filter` as its filters.
-    fn packed(index: &str, filter: &str, more: &str, data: &[u8]) -> Vec<u8> {
+    fn packed(rows: &str, filter: &str, more: &str, data: &[u8]) -> Vec<u8> {
         let head = format!(
-            "<< /Type /XRef /Size 10 /Root 1 0 R /W [1 4 2] /Index [{index}] /Filter {filter} \
+            "<< /Type /XRef /Size 10 /Root 1 0 R {rows} /Filter {filter} \
              /Length {} {more} >>\nstream\n",
             data.len()
         );
@@ -2485,7 +2569,7 @@ mod tests {
             };
             newest = pdf.len();
             pdf.extend(packed(
-                &format!("0 {objects}"),
+                &format!("/W [1 4 2] /Index [0 {objects}]"),
                 "/FlateDecode",
                 &more,
                 &data,
@@ -2505,11 +2589,11 @@ mod tests {
             rows[number * 7] = 1;
             rows[number * 7 + 1..][..4].copy_from_slice(&(at as u32).to_be_bytes());
         }
-        // The objects themselves, at the 4 bytes that each takes at least.
-        pdf.resize(pdf.len() + objects * 4, b' ');
+        // For the objects themselves, which take more than 3 bytes each.
+        pdf.resize(pdf.len() + objects * 3, b' ');
         let newest = pdf.len();
-        let index = format!("0 {objects}");
-        pdf.extend(packed(&index, "/FlateDecode", "", &deflated(&rows)));
+        let listed = format!("/W [1 4 2] /Index [0 {objects}]");
+        pdf.extend(packed(&listed, "/FlateDecode", "", &deflated(&rows)));
         let xref = root_xref(end(pdf, newest), b"").unwrap();
         assert_eq!(xref.len(), objects);
         assert_eq!(numbers(&xref, [4]), [Some(40)]);
@@ -2519,23 +2603,38 @@ mod tests {
     #[test]
     fn a_small_file_with_tables_beyond_all_bounds_is_not_read() {
         let zeros = |len| deflated(&vec![0; len]);
-        let chain = |data: &[u8], filter: &str, index: &str, streams: usize| {
+        let chain = |data: &[u8], filter: &str, rows: &str, streams: usize| {
             let (mut pdf, _) = start();
             let mut more = String::new();
             let mut newest = 0;
             for _ in 0..streams {
                 newest = pdf.len();
-                pdf.extend(packed(index, filter, &more, data));
+                pdf.extend(packed(rows, filter, &more, data));
                 more = format!("/Prev {newest}");
             }
             end(pdf, newest)
         };
 
+        let one = "/W [1 4 2] /Index [0 1]";
+        let far = "/W [1 4 2] /Index [4294967295 1]";
         let huge = zeros(Budget::TABLE + 1);
         let twice = "[/FlateDecode /FlateDecode]";
         for (name, pdf) in [
-            ("one table", chain(&huge, "/FlateDecode", "0 1", 1)),
-            ("packed twice", chain(&deflated(&huge), twice, "0 1", 1)),
+            ("one table", chain(&huge, "/FlateDecode", one, 1)),
+            ("packed twice", chain(&deflated(&huge), twice, one, 1)),
+            (
+                "a number",
+                chain(&deflated(&[1; 7]), "/FlateDecode", far, 1),
+            ),
+            ("more objects than fit in the file", {
+                let (mut pdf, _) = start();
+                pdf.resize(4 << 20, b' ');
+                let newest = pdf.len();
+                let listed = deflated(&[1; 7].repeat(1_500_000));
+                let rows = "/W [1 4 2] /Index [0 1500000]";
+                pdf.extend(packed(rows, "/FlateDecode", "", &listed));
+                end(pdf, newest)
+            }),
         ] {
             let read = root_xref(pdf, b"");
             assert!(matches!(read, Err(XRefError::TooLarge)), "{name}");
@@ -2560,9 +2659,21 @@ mod tests {
         for (name, pdf) in [
             (
                 "many tables",
-                chain(&zeros(100_000), "/FlateDecode", "0 1", 20),
+                chain(&zeros(100_000), "/FlateDecode", one, 20),
             ),
-            ("many objects", chain(&listed, "/FlateDecode", "1 10000", 1)),
+            (
+                "many objects",
+                chain(&listed, "/FlateDecode", "/W [1 4 2] /Index [1 10000]", 1),
+            ),
+            (
+                "short rows",
+                chain(
+                    &zeros(70_000),
+                    "/FlateDecode",
+                    &format!("/W [0 1 0] /Index [{}]", "0 500 ".repeat(140)),
+                    1,
+                ),
+            ),
             ("tables in tables", nested),
         ] {
             let pos = find_last_xref_pos(pdf.as_ref()).unwrap();
