@@ -7,8 +7,9 @@ use crate::object::Name;
 use crate::object::ObjectIdentifier;
 use crate::object::Stream;
 use crate::object::dict::keys::{
-    AUTHOR, CREATION_DATE, CREATOR, ENCRYPT, FIRST, ID, INDEX, INFO, KEYWORDS, METADATA, MOD_DATE,
-    N, OCPROPERTIES, PAGES, PREV, PRODUCER, ROOT, SIZE, SUBJECT, TITLE, TYPE, VERSION, W, XREF_STM,
+    AUTHOR, CREATION_DATE, CREATOR, ENCRYPT, FIRST, ID, INDEX, INFO, KEYWORDS, LENGTH, METADATA,
+    MOD_DATE, N, OCPROPERTIES, PAGES, PREV, PRODUCER, ROOT, SIZE, SUBJECT, TITLE, TYPE, VERSION, W,
+    XREF_STM,
 };
 use crate::object::dict::probe_dict;
 use crate::object::indirect::IndirectObject;
@@ -18,7 +19,7 @@ use crate::object::{Object, ObjectLike};
 use crate::pdf::PdfVersion;
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt};
-use crate::sync::{Arc, FxHashMap, RwLock, RwLockExt};
+use crate::sync::{Arc, FxHashMap, OnceLock, RwLock, RwLockExt};
 use crate::trivia::is_white_space_character;
 use crate::util::findr_needle;
 use crate::{PdfData, object};
@@ -288,6 +289,7 @@ impl XRef {
             metadata: Arc::new(Metadata::default()),
             trailer_data,
             password: password.to_vec(),
+            before: Arc::default(),
         })));
 
         // Read the trailer twice so the catalog can be in an encrypted object stream.
@@ -505,53 +507,46 @@ impl XRef {
 
     /// Whether a repair of the table gave the object other bytes than it had before.
     pub fn is_replaced(&self, id: ObjectIdentifier) -> bool {
-        let Inner::Some(repr) = &self.0 else {
+        let Some(before) = self.before_repair() else {
             return false;
         };
-        let moved = {
-            let map = repr.map.get();
-            map.before.get(&id) != map.xref_map.get(&id)
+        let Some(old) = before.get::<Object<'_>>(id) else {
+            return false;
         };
-        moved
-            && self
-                .before_repair(id)
-                .is_some_and(|(_, object)| self.get::<Object<'_>>(id) != Some(object))
+        let may_differ = before.entry(id) != self.entry(id)
+            || match &old {
+                // A length that was damaged could not be read without the repair.
+                Object::Stream(stream) => !stream
+                    .dict()
+                    .get_ref(LENGTH)
+                    .is_some_and(|length| before.may_have_lost(length.into())),
+                _ => false,
+            };
+        may_differ && self.get::<Object<'_>>(id) != Some(old)
     }
 
     /// Where the object was before a repair of the table, if it can be read there.
     pub fn place_before_repair(&self, id: ObjectIdentifier) -> Option<ObjectPlace> {
-        self.before_repair(id).map(|(place, _)| place)
+        let before = self.before_repair()?;
+        before.get::<Object<'_>>(id)?;
+        match before.entry(id)? {
+            EntryType::Normal(offset) => Some(ObjectPlace::Offset(offset)),
+            EntryType::ObjStream(stream, index) => Some(ObjectPlace::Packed { stream, index }),
+            EntryType::StreamCopy(..) => None,
+        }
     }
 
-    fn before_repair(&self, id: ObjectIdentifier) -> Option<(ObjectPlace, Object<'_>)> {
-        let Inner::Some(repr) = &self.0 else {
-            return None;
-        };
-        let read = |offset: usize, id: ObjectIdentifier| {
-            let mut r = Reader::new(repr.data.get().as_ref().get(offset..)?);
-            if r.clone().read_without_context::<ObjectIdentifier>()? != id {
-                return None;
-            }
-            let ctx = ReaderContext::new(self, false);
-            let object = r.read_with_context::<IndirectObject<Object<'_>>>(&ctx)?;
-            Some(object.get())
-        };
-        let entry = |id| repr.map.get().before.get(&id).copied();
+    fn before_repair(&self) -> Option<&Self> {
+        match &self.0 {
+            Inner::Dummy => None,
+            Inner::Some(r) => r.before.get(),
+        }
+    }
 
-        match entry(id)? {
-            EntryType::Normal(offset) => Some((ObjectPlace::Offset(offset), read(offset, id)?)),
-            EntryType::ObjStream(stream, index) => {
-                let stream_id = ObjectIdentifier::new(stream, 0);
-                let Some(EntryType::Normal(offset)) = entry(stream_id) else {
-                    return None;
-                };
-                let Object::Stream(_) = read(offset, stream_id)? else {
-                    return None;
-                };
-                let object = self.packed_at(offset, index, id)?;
-                Some((ObjectPlace::Packed { stream, index }, object))
-            }
-            EntryType::StreamCopy(..) => None,
+    fn entry(&self, id: ObjectIdentifier) -> Option<EntryType> {
+        match &self.0 {
+            Inner::Dummy => None,
+            Inner::Some(r) => r.map.get().xref_map.get(&id).copied(),
         }
     }
 
@@ -703,16 +698,13 @@ impl XRef {
         }
         if !packed.is_empty() {
             // The table is locked, so object streams are read through a copy of it.
-            let mut copy = SomeRepr::clone(r);
-            copy.data = Arc::new(Data::new(r.data.get().clone()));
             let mut known = map.clone();
             for (id, entry) in table {
                 if matches!(entry, EntryType::Normal(_)) {
                     known.xref_map.entry(*id).or_insert(*entry);
                 }
             }
-            copy.map = Arc::new(RwLock::new(known));
-            let copy = Self(Inner::Some(Arc::new(copy)));
+            let copy = r.with_map(known);
             let mut unpacks = BTreeMap::new();
             for (header, at, index, entries) in packed {
                 if *unpacks
@@ -731,7 +723,11 @@ impl XRef {
                 map.lost.entry(*id).or_insert(*entry);
             }
         }
-        map.before = core::mem::take(&mut locked.xref_map);
+        let _ = r.before.set(r.with_map(MapRepr {
+            xref_map: core::mem::take(&mut locked.xref_map),
+            repaired: true,
+            ..MapRepr::default()
+        }));
         *locked = map;
     }
 
@@ -840,7 +836,7 @@ impl XRef {
                     });
 
                 // Reading the stream may have repaired the table.
-                if self.is_rebuilt() {
+                if !was_repaired && self.is_rebuilt() {
                     return self.get_with(id, caller_ctx);
                 }
 
@@ -936,8 +932,6 @@ struct MapRepr {
     has_unread_streams: bool,
     /// Offsets where a repair kept an object whose header has the number of another.
     misnumbered: BTreeSet<usize>,
-    /// The table from before the repair.
-    before: XrefMap,
     /// Where a scan of the file found an object that parses, for the repair only.
     headers: Vec<(usize, ObjectIdentifier)>,
 }
@@ -968,6 +962,20 @@ struct SomeRepr {
     has_ocgs: bool,
     password: Vec<u8>,
     trailer_data: TrailerData,
+    /// The table from before a repair, to read what the file had then.
+    before: Arc<OnceLock<XRef>>,
+}
+
+impl SomeRepr {
+    /// The same file through another table, with its own object streams.
+    fn with_map(&self, map: MapRepr) -> XRef {
+        XRef(Inner::Some(Arc::new(Self {
+            data: Arc::new(Data::new(self.data.get().clone())),
+            map: Arc::new(RwLock::new(map)),
+            before: Arc::default(),
+            ..self.clone()
+        })))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1739,8 +1747,6 @@ mod tests {
 
     #[test]
     fn a_repair_goes_by_the_table_where_a_header_has_the_number_of_another_object() {
-        // `4@` marks where the table has object 4. An object it has nowhere is in stream 5.
-        const CATALOG: &str = "1@1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
         const GOOD: &str = "3@3 0 obj\n31\nendobj\n";
         const WRONG: &str = "4@3 0 obj\n41\nendobj\n";
         const COPY: &str = "4 0 obj\n42\nendobj\n";
@@ -1842,32 +1848,79 @@ mod tests {
                 [31, 41],
             ),
         ] {
-            let start = "%PDF-1.7\n2@2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n";
-            let mut pdf = String::new();
-            let mut entries = BTreeMap::from([1, 3].map(|number| {
-                let index = u32::from(number == 1);
-                (number, EntryType::ObjStream(5, index))
-            }));
-            let marked = [start, &objects.concat(), "66@ 0 obj\n61\nendobj\n"].concat();
-            for part in marked.split_inclusive('@') {
-                pdf.push_str(part);
-                if pdf.ends_with('@') {
-                    pdf.pop();
-                    let number = pdf.pop().and_then(|c| c.to_digit(10)).unwrap();
-                    entries.insert(number, EntryType::Normal(pdf.len()));
-                }
-            }
-            let xref = damaged(pdf, entries);
+            let xref = repaired(&objects.concat());
             let id = |number| ObjectIdentifier::new(number, 0);
 
-            assert_eq!(xref.get::<u32>(id(6)), Some(61));
-            assert!(xref.is_rebuilt());
             let found = [3, 4].map(|number| xref.get::<u32>(id(number)).unwrap_or(0));
             assert_eq!(found, read, "{name}");
             assert!(xref.get::<Dict<'_>>(id(1)).is_some(), "{name}");
-            for number in [1, 3, 4] {
-                assert!(!xref.is_replaced(id(number)), "{name}");
+            let replaced = [1, 3, 4].map(|number| xref.is_replaced(id(number)));
+            assert_eq!(replaced, [false, read[0] == 0, false], "{name}");
+        }
+    }
+
+    const CATALOG: &str = "1@1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+
+    /// `4@` marks where the table has object 4. Objects 1 and 3 are in stream 5 if it has none.
+    fn repaired(objects: &str) -> XRef {
+        let start = "%PDF-1.7\n2@2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n";
+        let mut pdf = String::new();
+        let mut entries = BTreeMap::from([1, 3].map(|number| {
+            let index = u32::from(number == 1);
+            (number, EntryType::ObjStream(5, index))
+        }));
+        let marked = [start, objects, "66@ 0 obj\n61\nendobj\n"].concat();
+        for part in marked.split_inclusive('@') {
+            pdf.push_str(part);
+            if pdf.ends_with('@') {
+                pdf.pop();
+                let number = pdf.pop().and_then(|c| c.to_digit(10)).unwrap();
+                entries.insert(number, EntryType::Normal(pdf.len()));
             }
+        }
+        let xref = damaged(pdf, entries);
+        assert_eq!(xref.get::<u32>(ObjectIdentifier::new(6, 0)), Some(61));
+        assert!(xref.is_rebuilt());
+        xref
+    }
+
+    #[test]
+    fn a_repair_tells_what_changed_through_an_object_that_a_stream_refers_to() {
+        let packed = |dict: &str, data: &str| {
+            format!("5@5 0 obj\n<< /Type /ObjStm {dict} >>\nstream\n{data}\nendstream\nendobj\n")
+        };
+        let plain = |data: &str| {
+            format!("3@3 0 obj\n<< /Length 7 0 R >>\nstream\n{data}\nendstream\nendobj\n")
+        };
+        let first = packed("/N 1 /First 7 0 R /Length 9", "3 0 31 32");
+        let count = packed("/N 7 0 R /First 4 /Length 6", "3 0 31");
+        let filter = packed("/N 1 /First 4 /Length 13 /Filter 7 0 R", "332030203331>");
+        let two_ends = plain("abc\nendstream xyz");
+        // What object 7 was, what its later copy is, and which objects changed.
+        for (name, object, old, new, changed) in [
+            (
+                "where the first object starts",
+                &first,
+                "4",
+                "7",
+                &[3, 7][..],
+            ),
+            ("the number of objects", &count, "1", "0", &[3, 7]),
+            ("the filter", &filter, "/ASCIIHexDecode", "null", &[3, 7]),
+            ("the length", &two_ends, "3", "17", &[3, 7]),
+            ("the same value", &first, "4", "4", &[]),
+            // Reading the length before the repair would have caused it.
+            ("a damaged length", &plain("abc "), "(", "4", &[]),
+        ] {
+            let xref = repaired(&format!(
+                "{CATALOG}{object}7@7 0 obj\n{old}\nendobj\n7 0 obj\n{new}\nendobj\n"
+            ));
+            let is_changed = |number: &u32| xref.is_replaced(ObjectIdentifier::new(*number, 0));
+            assert_eq!(
+                (1..8).filter(is_changed).collect::<Vec<_>>(),
+                changed,
+                "{name}"
+            );
         }
     }
 
