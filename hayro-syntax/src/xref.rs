@@ -57,7 +57,8 @@ pub(crate) fn root_xref(data: PdfData, password: &[u8]) -> Result<XRef, XRefErro
 }
 
 pub(crate) fn fallback(data: PdfData, password: &[u8]) -> Option<XRef> {
-    let (map, xref_input) = fallback_xref_map(&data, password);
+    let (mut map, xref_input) = fallback_xref_map(&data, password);
+    map.headers = vec![];
 
     if let Some(xref_input) = xref_input {
         XRef::new(data.clone(), map, xref_input, password).ok()
@@ -78,6 +79,7 @@ fn fallback_xref_map_inner<'a>(
 ) -> (MapRepr, Option<XRefInput<'a>>) {
     let mut xref_map: XrefMap = FxHashMap::default();
     let mut lost = BTreeMap::new();
+    let mut headers = vec![];
     let mut has_unread_streams = false;
     let mut stream_ids = BTreeSet::new();
     let mut trailer_dicts = vec![];
@@ -97,6 +99,7 @@ fn fallback_xref_map_inner<'a>(
                 let mut cloned = r.clone();
                 cloned.skip_white_spaces_and_comments();
                 if cloned.skip::<Object<'_>>(false).is_some() {
+                    headers.push((cur_pos, obj_id));
                     xref_map.insert(obj_id, EntryType::Normal(cur_pos));
                     last_obj = Some((obj_id, cur_pos));
                     dummy_ctx.set_obj_number(obj_id);
@@ -242,6 +245,7 @@ fn fallback_xref_map_inner<'a>(
         repaired: true,
         lost,
         has_unread_streams,
+        headers,
         ..MapRepr::default()
     };
 
@@ -259,10 +263,6 @@ fn fallback_xref_map_inner<'a>(
     }
 
     (map, input)
-}
-
-fn header_at(data: &[u8], offset: usize) -> Option<ObjectIdentifier> {
-    Reader::new(data.get(offset..)?).read_without_context()
 }
 
 const DUMMY_XREF: XRef = XRef(Inner::Dummy);
@@ -530,9 +530,12 @@ impl XRef {
         };
         let read = |offset: usize, id: ObjectIdentifier| {
             let mut r = Reader::new(repr.data.get().as_ref().get(offset..)?);
+            if r.clone().read_without_context::<ObjectIdentifier>()? != id {
+                return None;
+            }
             let ctx = ReaderContext::new(self, false);
             let object = r.read_with_context::<IndirectObject<Object<'_>>>(&ctx)?;
-            (object.id() == &id).then(|| object.get())
+            Some(object.get())
         };
         let entry = |id| repr.map.get().before.get(&id).copied();
 
@@ -555,14 +558,19 @@ impl XRef {
 
     /// The object, if it is the one at `index` in the object stream at `offset`.
     fn packed_at(&self, offset: usize, index: u32, id: ObjectIdentifier) -> Option<Object<'_>> {
-        let Inner::Some(repr) = &self.0 else {
-            return None;
-        };
+        let members = self.members_at(offset)?;
         let mut ctx = ReaderContext::new(self, false);
         ctx.set_obj_number(id);
         ctx.parent_chain_push(id);
-        let members = repr.data.stream_copy(offset, &ctx)?;
         (members.obj_number(index)? == id.obj_number).then(|| members.get(index, &ctx))?
+    }
+
+    fn members_at(&self, offset: usize) -> Option<&ObjectStream> {
+        let Inner::Some(repr) = &self.0 else {
+            return None;
+        };
+        let ctx = ReaderContext::new(self, false);
+        repr.data.stream_copy(offset, &ctx)
     }
 
     pub(crate) fn objects(&self) -> impl IntoIterator<Item = Object<'_>> + '_ {
@@ -621,46 +629,49 @@ impl XRef {
             return;
         }
 
-        let data = r.data.get().as_ref();
         let (mut map, input) = fallback_xref_map(r.data.get(), &r.password);
-        let table = &locked.xref_map;
-        let has_object = |at: usize, id| {
-            let mut r = Reader::new(data.get(at..).unwrap_or_default());
-            header_at(data, at) == Some(id) && r.skip::<IndirectObject<Object<'_>>>(false).is_some()
+        let headers = core::mem::take(&mut map.headers);
+        let header_at = |offset: usize| {
+            let at = headers.binary_search_by_key(&offset, |(at, _)| *at);
+            at.ok().map(|at| headers[at].1)
         };
+        let table = &locked.xref_map;
         // The table is locked, so object streams are read through another one.
         let repaired = LazyCell::new(|| {
             Self::new(r.data.get().clone(), map.clone(), input?, &r.password).ok()
         });
-        let own_copy = |id: ObjectIdentifier| match *table.get(&id)? {
-            entry @ EntryType::Normal(at) => has_object(at, id).then_some(entry),
+        let mut unpacks = BTreeMap::new();
+        let mut own_copy = |id: ObjectIdentifier| match *table.get(&id)? {
+            entry @ EntryType::Normal(at) => (header_at(at)? == id).then_some(entry),
             EntryType::ObjStream(stream, index) => {
                 let stream = ObjectIdentifier::new(stream, 0);
                 let EntryType::Normal(at) = *table.get(&stream)? else {
                     return None;
                 };
-                let packed = has_object(at, stream)
-                    .then(|| repaired.as_ref()?.packed_at(at, index, id))
-                    .flatten();
-                packed.map(|_| EntryType::StreamCopy(at, index))
+                let repaired = repaired.as_ref()?;
+                let is_readable = header_at(at)? == stream
+                    && *unpacks
+                        .entry(at)
+                        .or_insert_with(|| repaired.members_at(at).is_some());
+                is_readable.then(|| repaired.packed_at(at, index, id))??;
+                Some(EntryType::StreamCopy(at, index))
             }
             EntryType::StreamCopy(..) => None,
         };
-        // A header with the number of an object that the table has elsewhere is a wrong one.
-        let wrong_headers = table
-            .iter()
-            .filter_map(|(id, entry)| {
-                let EntryType::Normal(offset) = *entry else {
-                    return None;
-                };
-                let header = header_at(data, offset)?;
-                if header == *id || !has_object(offset, header) {
-                    return None;
-                }
-                let own = own_copy(header).filter(|own| own != entry)?;
-                Some((*id, offset, header, own))
-            })
-            .collect::<Vec<_>>();
+        // Many entries can lead to one header, whose object may be large.
+        let mut own_copies = BTreeMap::new();
+        let mut wrong_headers = vec![];
+        for (id, entry) in table {
+            // A header with the number of an object that the table has elsewhere is a wrong one.
+            if let EntryType::Normal(offset) = *entry
+                && let Some(header) = header_at(offset)
+                && header != *id
+                && let Some(own) = *own_copies.entry(header).or_insert_with(|| own_copy(header))
+                && own != *entry
+            {
+                wrong_headers.push((*id, offset, header, own));
+            }
+        }
         drop(repaired);
 
         for (id, offset, header, own) in wrong_headers {
@@ -886,6 +897,8 @@ struct MapRepr {
     misnumbered: BTreeSet<usize>,
     /// The table from before the repair.
     before: XrefMap,
+    /// Where a scan of the file found an object that parses, for the repair only.
+    headers: Vec<(usize, ObjectIdentifier)>,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -1746,6 +1759,43 @@ mod tests {
                 !xref.is_replaced(id(3)) && !xref.is_replaced(id(4)),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn a_repair_parses_an_object_once_however_many_entries_lead_to_it() {
+        const ENTRIES: u32 = 4_000;
+        let large = format!("[{}]", "1 ".repeat(100_000));
+        let plain = format!("3 0 obj\n{large}\nendobj\n");
+        let packed = format!(
+            "5 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length {} >>\nstream\n3 0 {large}\n\
+             endstream\nendobj\n",
+            4 + large.len()
+        );
+        let small = "3 0 obj\n[1]\nendobj\n";
+        for (name, own, wrong) in [
+            ("a large wrong object", small, plain.as_str()),
+            ("a large object of the table", &plain, small),
+            ("a large packed object of the table", &packed, small),
+        ] {
+            let start = "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+                         2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n";
+            let (own_at, wrong_at) = (start.len(), start.len() + own.len());
+            let mut entries = vec![
+                (1, EntryType::Normal(9)),
+                (3, EntryType::Normal(own_at)),
+                (5, EntryType::Normal(own_at)),
+            ];
+            if own == packed {
+                entries[1].1 = EntryType::ObjStream(5, 0);
+            }
+            entries.extend((6..6 + ENTRIES).map(|id| (id, EntryType::Normal(wrong_at))));
+            let xref = damaged([start, own, wrong].concat(), entries);
+            let started = std::time::Instant::now();
+            xref.repair();
+            assert!(started.elapsed().as_secs() < 5, "{name}");
+            let three = xref.get::<Array<'_>>(ObjectIdentifier::new(3, 0)).unwrap();
+            assert_eq!(three.raw_iter().count() == 1, own == small, "{name}");
         }
     }
 
