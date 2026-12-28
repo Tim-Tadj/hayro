@@ -26,6 +26,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::LazyCell;
 use core::cmp::max;
 use core::iter;
 use core::ops::{Deref, Range};
@@ -545,16 +546,23 @@ impl XRef {
                 let Object::Stream(_) = read(offset, stream_id)? else {
                     return None;
                 };
-                let mut ctx = ReaderContext::new(self, false);
-                ctx.set_obj_number(id);
-                ctx.parent_chain_push(id);
-                let members = repr.data.stream_copy(offset, &ctx)?;
-                let object = members.get(index, &ctx)?;
-                (members.obj_number(index)? == id.obj_number)
-                    .then_some((ObjectPlace::Packed { stream, index }, object))
+                let object = self.packed_at(offset, index, id)?;
+                Some((ObjectPlace::Packed { stream, index }, object))
             }
             EntryType::StreamCopy(..) => None,
         }
+    }
+
+    /// The object, if it is the one at `index` in the object stream at `offset`.
+    fn packed_at(&self, offset: usize, index: u32, id: ObjectIdentifier) -> Option<Object<'_>> {
+        let Inner::Some(repr) = &self.0 else {
+            return None;
+        };
+        let mut ctx = ReaderContext::new(self, false);
+        ctx.set_obj_number(id);
+        ctx.parent_chain_push(id);
+        let members = repr.data.stream_copy(offset, &ctx)?;
+        (members.obj_number(index)? == id.obj_number).then(|| members.get(index, &ctx))?
     }
 
     pub(crate) fn objects(&self) -> impl IntoIterator<Item = Object<'_>> + '_ {
@@ -614,29 +622,56 @@ impl XRef {
         }
 
         let data = r.data.get().as_ref();
-        let (mut map, _) = fallback_xref_map(r.data.get(), &r.password);
-        for (id, entry) in &locked.xref_map {
-            // A header with the number of an object that the table has elsewhere is a wrong one.
-            if let EntryType::Normal(offset) = entry
-                && let Some(header) = header_at(data, *offset)
-                && header != *id
-                && let Some(own @ EntryType::Normal(place)) = locked.xref_map.get(&header)
-                && place != offset
-                && header_at(data, *place) == Some(header)
-                && [offset, place].into_iter().all(|at| {
-                    let mut r = Reader::new(&data[*at..]);
-                    r.skip::<IndirectObject<Object<'_>>>(false).is_some()
-                })
-            {
-                if map.xref_map.get(&header) == Some(entry) {
-                    map.xref_map.insert(header, *own);
-                }
-                // The key of an encrypted object depends on its number.
-                if r.decryptor.is_none() && !map.xref_map.contains_key(id) {
-                    map.xref_map.insert(*id, *entry);
-                    map.misnumbered.insert(*offset);
-                }
+        let (mut map, input) = fallback_xref_map(r.data.get(), &r.password);
+        let table = &locked.xref_map;
+        let has_object = |at: usize, id| {
+            let mut r = Reader::new(data.get(at..).unwrap_or_default());
+            header_at(data, at) == Some(id) && r.skip::<IndirectObject<Object<'_>>>(false).is_some()
+        };
+        // The table is locked, so object streams are read through another one.
+        let repaired = LazyCell::new(|| {
+            Self::new(r.data.get().clone(), map.clone(), input?, &r.password).ok()
+        });
+        let own_copy = |id: ObjectIdentifier| match *table.get(&id)? {
+            entry @ EntryType::Normal(at) => has_object(at, id).then_some(entry),
+            EntryType::ObjStream(stream, index) => {
+                let stream = ObjectIdentifier::new(stream, 0);
+                let EntryType::Normal(at) = *table.get(&stream)? else {
+                    return None;
+                };
+                let packed = has_object(at, stream)
+                    .then(|| repaired.as_ref()?.packed_at(at, index, id))
+                    .flatten();
+                packed.map(|_| EntryType::StreamCopy(at, index))
             }
+            EntryType::StreamCopy(..) => None,
+        };
+        // A header with the number of an object that the table has elsewhere is a wrong one.
+        let wrong_headers = table
+            .iter()
+            .filter_map(|(id, entry)| {
+                let EntryType::Normal(offset) = *entry else {
+                    return None;
+                };
+                let header = header_at(data, offset)?;
+                (header != *id && has_object(offset, header))
+                    .then(|| Some((*id, offset, header, own_copy(header)?)))?
+            })
+            .collect::<Vec<_>>();
+        drop(repaired);
+
+        for (id, offset, header, own) in wrong_headers {
+            let entry = EntryType::Normal(offset);
+            if map.xref_map.get(&header) == Some(&entry) {
+                map.xref_map.insert(header, own);
+            }
+            // The key of an encrypted object depends on its number.
+            if r.decryptor.is_none() && !map.xref_map.contains_key(&id) {
+                map.xref_map.insert(id, entry);
+                map.misnumbered.insert(offset);
+            }
+        }
+        for (id, entry) in &locked.xref_map {
             if !map.xref_map.contains_key(id) {
                 map.lost.entry(*id).or_insert(*entry);
             }
@@ -1650,11 +1685,16 @@ mod tests {
         // Object 4 is written under the header of object 3.
         let (sound, broken) = ("3 0 obj\n31\nendobj\n", "3 x obj\n31\nendobj\n");
         let copy = "4 0 obj\n42\nendobj\n";
+        let packed = "5 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 6 >>\nstream\n3 0 31\n\
+                      endstream\nendobj\n";
         for (name, first, wrong_first, last, read) in [
             ("a later header", sound, false, "", [31, 41]),
             ("an earlier header", sound, true, "", [31, 41]),
             ("object 3 is damaged", broken, false, "", [41, 0]),
             ("object 4 is elsewhere too", sound, false, copy, [31, 42]),
+            ("a later header, packed", packed, false, "", [31, 41]),
+            ("an earlier header, packed", packed, true, "", [31, 41]),
+            ("packed, object 4 elsewhere", packed, false, copy, [31, 42]),
         ] {
             let mislabelled = "3 0 obj\n41\nendobj\n";
             let (a, b) = if wrong_first {
@@ -1676,16 +1716,18 @@ mod tests {
                 pdf.push_str(object);
             }
             let (three, four) = if wrong_first { (3, 2) } else { (2, 3) };
-            let xref = damaged(
-                pdf,
-                [
-                    (1, EntryType::Normal(offsets[0])),
-                    (2, EntryType::Normal(offsets[1])),
-                    (3, EntryType::Normal(offsets[three])),
-                    (4, EntryType::Normal(offsets[four])),
-                    (6, EntryType::Normal(offsets[4] + 1)),
-                ],
-            );
+            let mut entries = vec![
+                (1, EntryType::Normal(offsets[0])),
+                (2, EntryType::Normal(offsets[1])),
+                (3, EntryType::Normal(offsets[three])),
+                (4, EntryType::Normal(offsets[four])),
+                (6, EntryType::Normal(offsets[4] + 1)),
+            ];
+            if first == packed {
+                entries[2].1 = EntryType::ObjStream(5, 0);
+                entries.push((5, EntryType::Normal(offsets[three])));
+            }
+            let xref = damaged(pdf, entries);
             let id = |number| ObjectIdentifier::new(number, 0);
 
             assert_eq!(xref.get::<u32>(id(6)), Some(61));
@@ -1762,7 +1804,7 @@ mod tests {
         );
     }
 
-    fn damaged<const N: usize>(pdf: String, entries: [(u32, EntryType); N]) -> XRef {
+    fn damaged(pdf: String, entries: impl IntoIterator<Item = (u32, EntryType)>) -> XRef {
         let map = MapRepr {
             xref_map: entries
                 .into_iter()
