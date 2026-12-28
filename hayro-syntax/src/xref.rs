@@ -1033,8 +1033,8 @@ impl Budget {
     const PER_BYTE: u64 = 16;
     /// Clears the largest object number of the specification, in rows of 20 bytes.
     const TABLE: usize = 256 << 20;
-    /// About what an object takes in memory, so that a small file cannot list any number of them.
-    const PER_OBJECT: u64 = 128;
+    /// Allows a small file no more objects than the specification does, 8,388,607.
+    const PER_OBJECT: u64 = 256;
 
     fn new(len: usize) -> Self {
         Self(Some(Self::LEAST.max(len as u64 * Self::PER_BYTE)))

@@ -50,8 +50,9 @@ pub(crate) mod flate {
         let initial = data.len().clamp(512, WINDOW_SIZE);
 
         loop {
-            let len = (out.len() * 2).max(initial);
-            out.resize(len.min(limit.saturating_add(1)), 0);
+            let len = (out.len() * 2).max(initial).min(limit.saturating_add(1));
+            out.reserve_exact(len - out.len());
+            out.resize(len, 0);
 
             let (total_in, total_out) = (inflate.total_in(), inflate.total_out());
             let result = inflate.decompress(data, &mut out[written..], InflateFlush::Finish);
@@ -94,7 +95,9 @@ pub(crate) mod flate {
 
         loop {
             let len = (out.len() * 2).max(initial);
-            out.resize(len.min(limit.saturating_add(start + 1)), 0);
+            let len = len.min(limit.saturating_add(start + 1));
+            out.reserve_exact(len - out.len());
+            out.resize(len, 0);
 
             let (status, consumed, produced) = decompress(
                 &mut decompressor,
