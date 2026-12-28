@@ -22,6 +22,8 @@ pub struct Pdf {
 pub enum LoadPdfError {
     /// An error occurred while processing an encrypted document.
     Decryption(DecryptionError),
+    /// The cross-reference tables of the PDF take too much work to read.
+    TooLarge,
     /// The PDF was invalid or could not be parsed due to some other unknown reason.
     Invalid,
 }
@@ -30,6 +32,7 @@ impl core::fmt::Display for LoadPdfError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Decryption(_) => write!(f, "failed to decrypt PDF"),
+            Self::TooLarge => write!(f, "the cross-reference tables are too large"),
             Self::Invalid => write!(f, "invalid PDF"),
         }
     }
@@ -39,7 +42,7 @@ impl core::error::Error for LoadPdfError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Decryption(e) => Some(e),
-            Self::Invalid => None,
+            Self::TooLarge | Self::Invalid => None,
         }
     }
 }
@@ -65,6 +68,7 @@ impl Pdf {
                 XRefError::Unknown => {
                     fallback(data.clone(), password).ok_or(LoadPdfError::Invalid)?
                 }
+                XRefError::TooLarge => return Err(LoadPdfError::TooLarge),
                 XRefError::Encryption(e) => return Err(LoadPdfError::Decryption(e)),
             },
         };
