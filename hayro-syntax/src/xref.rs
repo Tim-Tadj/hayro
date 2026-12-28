@@ -1648,15 +1648,13 @@ mod tests {
     #[test]
     fn a_repair_goes_by_the_table_where_a_header_has_the_number_of_another_object() {
         // Object 4 is written under the header of object 3.
-        for (name, first, wrong_first, read) in [
-            ("a later header", "3 0 obj\n31\nendobj\n", false, [31, 41]),
-            ("an earlier header", "3 0 obj\n31\nendobj\n", true, [31, 41]),
-            (
-                "object 3 is damaged",
-                "3 x obj\n31\nendobj\n",
-                false,
-                [41, 0],
-            ),
+        let (sound, broken) = ("3 0 obj\n31\nendobj\n", "3 x obj\n31\nendobj\n");
+        let copy = "4 0 obj\n42\nendobj\n";
+        for (name, first, wrong_first, last, read) in [
+            ("a later header", sound, false, "", [31, 41]),
+            ("an earlier header", sound, true, "", [31, 41]),
+            ("object 3 is damaged", broken, false, "", [41, 0]),
+            ("object 4 is elsewhere too", sound, false, copy, [31, 42]),
         ] {
             let mislabelled = "3 0 obj\n41\nendobj\n";
             let (a, b) = if wrong_first {
@@ -1672,6 +1670,7 @@ mod tests {
                 a,
                 b,
                 "6 0 obj\n61\nendobj\n",
+                last,
             ] {
                 offsets.push(pdf.len());
                 pdf.push_str(object);
