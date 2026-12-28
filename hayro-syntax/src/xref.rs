@@ -26,7 +26,6 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::LazyCell;
 use core::cmp::max;
 use core::iter;
 use core::ops::{Deref, Range};
@@ -629,62 +628,104 @@ impl XRef {
             return;
         }
 
-        let (mut map, input) = fallback_xref_map(r.data.get(), &r.password);
-        let headers = core::mem::take(&mut map.headers);
-        let header_at = |offset: usize| {
-            let at = headers.binary_search_by_key(&offset, |(at, _)| *at);
-            at.ok().map(|at| headers[at].1)
+        let (mut map, _) = fallback_xref_map(r.data.get(), &r.password);
+        let scanned = core::mem::take(&mut map.headers);
+        let reader_at = |offset, len| {
+            let data = r.data.get().as_ref().get(offset..)?;
+            Some(Reader::new(&data[..data.len().min(len)]))
         };
         let table = &locked.xref_map;
-        // The table is locked, so object streams are read through another one.
-        let repaired = LazyCell::new(|| {
-            Self::new(r.data.get().clone(), map.clone(), input?, &r.password).ok()
-        });
-        let mut unpacks = BTreeMap::new();
-        let mut own_copy = |id: ObjectIdentifier| match *table.get(&id)? {
-            entry @ EntryType::Normal(at) => (header_at(at)? == id).then_some(entry),
-            EntryType::ObjStream(stream, index) => {
-                let stream = ObjectIdentifier::new(stream, 0);
-                let EntryType::Normal(at) = *table.get(&stream)? else {
-                    return None;
-                };
-                let repaired = repaired.as_ref()?;
-                let is_readable = header_at(at)? == stream
-                    && *unpacks
-                        .entry(at)
-                        .or_insert_with(|| repaired.members_at(at).is_some());
-                is_readable.then(|| repaired.packed_at(at, index, id))??;
-                Some(EntryType::StreamCopy(at, index))
-            }
-            EntryType::StreamCopy(..) => None,
+
+        // The scan misses a header that follows `endobj` directly or an unclosed dictionary. Many
+        // entries can lead into one long number, so only a short header is read.
+        const MAX_HEADER_LEN: usize = 64;
+        let scanned_at = |offset| {
+            let at = scanned.binary_search_by_key(&offset, |(at, _)| *at).ok()?;
+            Some(scanned[at].1)
         };
-        // Many entries can lead to one header, whose object may be large.
-        let mut own_copies = BTreeMap::new();
-        let mut wrong_headers = vec![];
+        let header_at = |offset| {
+            scanned_at(offset).or_else(|| {
+                reader_at(offset, MAX_HEADER_LEN)?.read_without_context::<ObjectIdentifier>()
+            })
+        };
+        let is_readable = |offset| {
+            scanned_at(offset).is_some()
+                || reader_at(offset, usize::MAX)
+                    .is_some_and(|mut r| r.skip::<IndirectObject<Object<'_>>>(false).is_some())
+        };
+
+        // A header with the number of an object that the table has elsewhere is a wrong one.
+        // Many entries can lead to one, so each object is read once per header.
+        let mut wrong_headers = BTreeMap::<_, Vec<_>>::new();
         for (id, entry) in table {
-            // A header with the number of an object that the table has elsewhere is a wrong one.
             if let EntryType::Normal(offset) = *entry
                 && let Some(header) = header_at(offset)
                 && header != *id
-                && let Some(own) = *own_copies.entry(header).or_insert_with(|| own_copy(header))
-                && own != *entry
             {
-                wrong_headers.push((*id, offset, header, own));
+                wrong_headers.entry(header).or_default().push((*id, offset));
             }
         }
-        drop(repaired);
+        let put_right = |map: &mut MapRepr, header, own, entries: &[(ObjectIdentifier, usize)]| {
+            for (id, offset) in entries {
+                let entry = EntryType::Normal(*offset);
+                if own == entry {
+                    continue;
+                }
+                if map.xref_map.get(&header) == Some(&entry) {
+                    map.xref_map.insert(header, own);
+                }
+                // The key of an encrypted object depends on its number.
+                if r.decryptor.is_none() && !map.xref_map.contains_key(id) {
+                    map.xref_map.insert(*id, entry);
+                    map.misnumbered.insert(*offset);
+                }
+            }
+        };
 
-        for (id, offset, header, own) in wrong_headers {
-            let entry = EntryType::Normal(offset);
-            if map.xref_map.get(&header) == Some(&entry) {
-                map.xref_map.insert(header, own);
-            }
-            // The key of an encrypted object depends on its number.
-            if r.decryptor.is_none() && !map.xref_map.contains_key(&id) {
-                map.xref_map.insert(id, entry);
-                map.misnumbered.insert(offset);
+        let mut packed = vec![];
+        for (header, entries) in &wrong_headers {
+            match table.get(header) {
+                Some(own @ EntryType::Normal(at)) => {
+                    if header_at(*at) == Some(*header) && is_readable(*at) {
+                        put_right(&mut map, *header, *own, entries);
+                    }
+                }
+                Some(EntryType::ObjStream(stream, index)) => {
+                    let stream = ObjectIdentifier::new(*stream, 0);
+                    if let Some(EntryType::Normal(at)) = table.get(&stream)
+                        && header_at(*at) == Some(stream)
+                    {
+                        packed.push((*header, *at, *index, entries));
+                    }
+                }
+                _ => {}
             }
         }
+        if !packed.is_empty() {
+            // The table is locked, so object streams are read through a copy of it.
+            let mut copy = SomeRepr::clone(r);
+            copy.data = Arc::new(Data::new(r.data.get().clone()));
+            let mut known = map.clone();
+            for (id, entry) in table {
+                if matches!(entry, EntryType::Normal(_)) {
+                    known.xref_map.entry(*id).or_insert(*entry);
+                }
+            }
+            copy.map = Arc::new(RwLock::new(known));
+            let copy = Self(Inner::Some(Arc::new(copy)));
+            let mut unpacks = BTreeMap::new();
+            for (header, at, index, entries) in packed {
+                if *unpacks
+                    .entry(at)
+                    .or_insert_with(|| copy.members_at(at).is_some())
+                    && copy.packed_at(at, index, header).is_some()
+                {
+                    let own = EntryType::StreamCopy(at, index);
+                    put_right(&mut map, header, own, entries);
+                }
+            }
+        }
+
         for (id, entry) in &locked.xref_map {
             if !map.xref_map.contains_key(id) {
                 map.lost.entry(*id).or_insert(*entry);
@@ -1404,7 +1445,7 @@ fn parse_metadata(info_dict: &Dict<'_>) -> Metadata {
 mod tests {
     use super::*;
     use alloc::format;
-    use alloc::string::ToString;
+    use alloc::string::{String, ToString};
 
     fn object_stream(count: usize, header: &str, body: &str) -> ObjectStream {
         let first = header.len();
@@ -1698,55 +1739,123 @@ mod tests {
 
     #[test]
     fn a_repair_goes_by_the_table_where_a_header_has_the_number_of_another_object() {
-        // Object 4 is written under the header of object 3.
-        let (sound, broken) = ("3 0 obj\n31\nendobj\n", "3 x obj\n31\nendobj\n");
-        const LISTED_TWICE: &str = "the table has object 4 at object 3";
-        let copy = "4 0 obj\n42\nendobj\n";
-        let packed = "5 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 6 >>\nstream\n3 0 31\n\
-                      endstream\nendobj\n";
-        for (name, first, wrong_first, last, read) in [
-            ("a later header", sound, false, "", [31, 41]),
-            ("an earlier header", sound, true, "", [31, 41]),
-            ("object 3 is damaged", broken, false, "", [41, 0]),
-            ("object 4 is elsewhere too", sound, false, copy, [31, 42]),
-            ("a later header, packed", packed, false, "", [31, 41]),
-            ("an earlier header, packed", packed, true, "", [31, 41]),
-            ("packed, object 4 elsewhere", packed, false, copy, [31, 42]),
-            (LISTED_TWICE, sound, true, "", [31, 0]),
+        // `4@` marks where the table has object 4. An object it has nowhere is in stream 5.
+        const CATALOG: &str = "1@1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+        const GOOD: &str = "3@3 0 obj\n31\nendobj\n";
+        const WRONG: &str = "4@3 0 obj\n41\nendobj\n";
+        const COPY: &str = "4 0 obj\n42\nendobj\n";
+        const GLUE: &str = "8 0 obj\n81\nendobj";
+        const OPEN: &str = "8 0 obj\n<< /A 81\nendobj\n";
+        const PACKED: &str = "5@5 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 6 >>\nstream\n\
+                              3 0 31\nendstream\nendobj\n";
+        const WITH_CATALOG: &str = "5@5 0 obj\n<< /Type /ObjStm /N 2 /First 8 /Length 44 >>\n\
+                                    stream\n3 0 1 3 31 << /Type /Catalog /Pages 2 0 R >>\n\
+                                    endstream\nendobj\n";
+        let counted = PACKED.replace("/N 1", "/N 7 0 R");
+        for (name, objects, read) in [
+            ("a later header", [CATALOG, GOOD, WRONG, ""], [31, 41]),
+            ("an earlier header", [CATALOG, WRONG, GOOD, ""], [31, 41]),
+            (
+                "object 3 is damaged",
+                [CATALOG, "3@3 x obj\n31\nendobj\n", WRONG, ""],
+                [41, 0],
+            ),
+            (
+                "object 3 is glued and damaged",
+                [CATALOG, GLUE, "3@3 0 obj\n(31\nendobj\n", WRONG],
+                [41, 0],
+            ),
+            (
+                "object 4 is elsewhere too",
+                [CATALOG, GOOD, WRONG, COPY],
+                [31, 42],
+            ),
+            (
+                "a later header, packed",
+                [CATALOG, PACKED, WRONG, ""],
+                [31, 41],
+            ),
+            (
+                "an earlier header, packed",
+                [CATALOG, WRONG, PACKED, ""],
+                [31, 41],
+            ),
+            (
+                "packed, object 4 elsewhere",
+                [CATALOG, PACKED, WRONG, COPY],
+                [31, 42],
+            ),
+            (
+                "the table has object 4 at object 3",
+                [
+                    CATALOG,
+                    "3 0 obj\n41\nendobj\n",
+                    "3@4@3 0 obj\n31\nendobj\n",
+                    "",
+                ],
+                [31, 0],
+            ),
+            ("object 3 is glued", [CATALOG, GLUE, GOOD, WRONG], [31, 41]),
+            (
+                "object 3 is glued, after the header",
+                [CATALOG, WRONG, GLUE, GOOD],
+                [31, 41],
+            ),
+            (
+                "object 3 is in an open dictionary",
+                [CATALOG, WRONG, OPEN, &format!("{GOOD}>>\n")],
+                [31, 41],
+            ),
+            (
+                "the stream is glued",
+                [CATALOG, GLUE, PACKED, WRONG],
+                [31, 41],
+            ),
+            (
+                "the header is glued",
+                [CATALOG, GOOD, GLUE, WRONG],
+                [31, 41],
+            ),
+            (
+                "the catalog is packed",
+                ["", WITH_CATALOG, "4@1 0 obj\n41\nendobj\n", ""],
+                [31, 41],
+            ),
+            (
+                "the count of the stream is glued",
+                [
+                    CATALOG,
+                    &format!("{GLUE}7@7 0 obj\n1\nendobj\n{counted}"),
+                    WRONG,
+                    "",
+                ],
+                [0, 41],
+            ),
+            (
+                "the count of the stream is under a wrong header",
+                [
+                    CATALOG,
+                    &format!("{counted}7@7 0 obj\n1\nendobj\n"),
+                    "9@7 0 obj\n0\nendobj\n",
+                    WRONG,
+                ],
+                [31, 41],
+            ),
         ] {
-            let mislabelled = "3 0 obj\n41\nendobj\n";
-            let (a, b) = if wrong_first {
-                (mislabelled, first)
-            } else {
-                (first, mislabelled)
-            };
-            let mut pdf = "%PDF-1.7\n".to_string();
-            let mut offsets = vec![];
-            for object in [
-                "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-                "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n",
-                a,
-                b,
-                "6 0 obj\n61\nendobj\n",
-                last,
-            ] {
-                offsets.push(pdf.len());
-                pdf.push_str(object);
-            }
-            let (three, four) = if wrong_first { (3, 2) } else { (2, 3) };
-            let mut entries = vec![
-                (1, EntryType::Normal(offsets[0])),
-                (2, EntryType::Normal(offsets[1])),
-                (3, EntryType::Normal(offsets[three])),
-                (4, EntryType::Normal(offsets[four])),
-                (6, EntryType::Normal(offsets[4] + 1)),
-            ];
-            if first == packed {
-                entries[2].1 = EntryType::ObjStream(5, 0);
-                entries.push((5, EntryType::Normal(offsets[three])));
-            }
-            if name == LISTED_TWICE {
-                entries[3].1 = entries[2].1;
+            let start = "%PDF-1.7\n2@2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n";
+            let mut pdf = String::new();
+            let mut entries = BTreeMap::from([1, 3].map(|number| {
+                let index = u32::from(number == 1);
+                (number, EntryType::ObjStream(5, index))
+            }));
+            let marked = [start, &objects.concat(), "66@ 0 obj\n61\nendobj\n"].concat();
+            for part in marked.split_inclusive('@') {
+                pdf.push_str(part);
+                if pdf.ends_with('@') {
+                    pdf.pop();
+                    let number = pdf.pop().and_then(|c| c.to_digit(10)).unwrap();
+                    entries.insert(number, EntryType::Normal(pdf.len()));
+                }
             }
             let xref = damaged(pdf, entries);
             let id = |number| ObjectIdentifier::new(number, 0);
@@ -1755,10 +1864,10 @@ mod tests {
             assert!(xref.is_rebuilt());
             let found = [3, 4].map(|number| xref.get::<u32>(id(number)).unwrap_or(0));
             assert_eq!(found, read, "{name}");
-            assert!(
-                !xref.is_replaced(id(3)) && !xref.is_replaced(id(4)),
-                "{name}"
-            );
+            assert!(xref.get::<Dict<'_>>(id(1)).is_some(), "{name}");
+            for number in [1, 3, 4] {
+                assert!(!xref.is_replaced(id(number)), "{name}");
+            }
         }
     }
 
@@ -1772,15 +1881,22 @@ mod tests {
              endstream\nendobj\n",
             4 + large.len()
         );
+        let hidden = format!("<< /A {plain}>>\n");
+        let number = format!("{} 0 obj\n1\nendobj\n", "1".repeat(200_000));
         let small = "3 0 obj\n[1]\nendobj\n";
         for (name, own, wrong) in [
             ("a large wrong object", small, plain.as_str()),
             ("a large object of the table", &plain, small),
             ("a large packed object of the table", &packed, small),
+            ("a large object the scan misses", &hidden, small),
+            ("a large wrong object the scan misses", small, &hidden),
+            ("entries at each digit of a long number", small, &number),
         ] {
             let start = "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
                          2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n";
-            let (own_at, wrong_at) = (start.len(), start.len() + own.len());
+            let header = |object: &str| object.find("0 obj").unwrap() - 2;
+            let own_at = start.len() + header(own);
+            let wrong_at = start.len() + own.len() + header(wrong);
             let mut entries = vec![
                 (1, EntryType::Normal(9)),
                 (3, EntryType::Normal(own_at)),
@@ -1789,13 +1905,38 @@ mod tests {
             if own == packed {
                 entries[1].1 = EntryType::ObjStream(5, 0);
             }
-            entries.extend((6..6 + ENTRIES).map(|id| (id, EntryType::Normal(wrong_at))));
+            let step = usize::from(wrong == number);
+            entries.extend((0..ENTRIES).map(|entry| {
+                let at = wrong_at - step * entry as usize;
+                (6 + entry, EntryType::Normal(at))
+            }));
             let xref = damaged([start, own, wrong].concat(), entries);
             let started = std::time::Instant::now();
             xref.repair();
             assert!(started.elapsed().as_secs() < 5, "{name}");
             let three = xref.get::<Array<'_>>(ObjectIdentifier::new(3, 0)).unwrap();
             assert_eq!(three.raw_iter().count() == 1, own == small, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_repair_goes_by_the_table_in_an_encrypted_file() {
+        let data = std::fs::read("../tests/pdfs/custom/catalog-in-objstm-aes.pdf").unwrap();
+        // The catalog and object 8 are in an object stream.
+        for (header, wrong, number) in [
+            ("\n13 0 obj", "\n11 0 obj", 11),
+            ("\n7 0 obj", "\n8 0 obj", 8),
+        ] {
+            let id = ObjectIdentifier::new(number, 0);
+            let mut data = data.clone();
+            let at = crate::util::find_needle(&data, header.as_bytes()).unwrap();
+            let sound = root_xref(data.clone().into(), b"").unwrap();
+            data[at..at + wrong.len()].copy_from_slice(wrong.as_bytes());
+            let xref = root_xref(data.into(), b"").unwrap();
+            xref.repair();
+            assert!(sound.get::<Dict<'_>>(id).is_some());
+            assert_eq!(xref.get::<Dict<'_>>(id), sound.get::<Dict<'_>>(id));
+            assert!(!xref.is_replaced(id));
         }
     }
 
