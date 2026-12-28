@@ -1023,37 +1023,51 @@ impl XRefEntry {
     }
 }
 
-/// What reading the tables of a file may still take, or `None` once it took more.
-struct Budget(Option<u64>);
+/// Bounds what reading the tables can cost, far above what a sound file needs.
+struct Budget {
+    /// Bytes left to read and unpack, `None` once a limit is passed.
+    work: Option<u64>,
+    /// Bytes that one table may unpack to.
+    table: usize,
+    objects: usize,
+}
 
 impl Budget {
+    const PER_BYTE: usize = 16;
     /// Clears a table of 100,000 objects that each of 1,000 updates repeats, which is 800 MB of
     /// rows and can be in a file of 3 MB.
-    const LEAST: u64 = 2 << 30;
-    const PER_BYTE: u64 = 16;
-    /// Clears the largest object number of the specification, in rows of 20 bytes.
-    const TABLE: usize = 256 << 20;
-    /// Allows a small file no more objects than the specification does, 8,388,607.
-    const PER_OBJECT: u64 = 256;
+    const WORK: u64 = 2 << 30;
+    /// The most objects that the specification allows, in the usual rows of 7 bytes and a
+    /// predictor.
+    const TABLE: usize = 64 << 20;
+    /// The same number of objects in rows of 32 bytes.
+    const MAX_TABLE: usize = 256 << 20;
+    const OBJECTS: usize = 1 << 20;
 
     fn new(len: usize) -> Self {
-        Self(Some(Self::LEAST.max(len as u64 * Self::PER_BYTE)))
+        let scaled = len.saturating_mul(Self::PER_BYTE);
+        Self {
+            work: Some(Self::WORK.max(scaled as u64)),
+            table: scaled.clamp(Self::TABLE, Self::MAX_TABLE),
+            // Even packed, an object takes about 4 bytes.
+            objects: len.max(Self::OBJECTS),
+        }
     }
 
     fn take(&mut self, amount: u64) -> Option<()> {
-        self.0 = self.0?.checked_sub(amount);
-        self.0.map(drop)
+        self.work = self.work?.checked_sub(amount);
+        self.work.map(drop)
     }
 
     fn decode<'a>(&mut self, stream: &Stream<'a>) -> Option<Cow<'a, [u8]>> {
-        let mut allowance = Self::TABLE;
+        let mut allowance = self.table;
         match stream.decoded_data_within(&mut allowance) {
             Ok(data) => {
-                self.take((Self::TABLE - allowance) as u64)?;
+                self.take((self.table - allowance) as u64)?;
                 Some(data)
             }
             Err(DecodeFailure::TooLong) => {
-                self.0 = None;
+                self.work = None;
                 None
             }
             Err(_) => None,
@@ -1066,10 +1080,11 @@ impl Budget {
         id: ObjectIdentifier,
         entry: EntryType,
     ) -> Option<()> {
-        match xref_map.insert(id, entry) {
-            Some(_) => Some(()),
-            None => self.take(Self::PER_OBJECT),
+        xref_map.insert(id, entry);
+        if xref_map.len() > self.objects {
+            self.work = None;
         }
+        self.work.map(drop)
     }
 }
 
@@ -1080,7 +1095,7 @@ fn populate_xref_impl<'a>(
 ) -> Result<&'a [u8], XRefError> {
     let mut budget = Budget::new(data.len());
     let trailer = populate_xref_chain(data, pos, xref_map, &mut budget);
-    trailer.ok_or(match budget.0 {
+    trailer.ok_or(match budget.work {
         Some(_) => XRefError::Unknown,
         None => XRefError::TooLarge,
     })
@@ -2482,6 +2497,26 @@ mod tests {
     }
 
     #[test]
+    fn the_most_objects_that_a_file_can_have_are_read() {
+        let objects = 8_388_607;
+        let (mut pdf, entries) = start();
+        let mut rows = [2, 0, 0, 0, 9, 0, 0].repeat(objects);
+        for (number, at) in entries {
+            rows[number * 7] = 1;
+            rows[number * 7 + 1..][..4].copy_from_slice(&(at as u32).to_be_bytes());
+        }
+        // The objects themselves, at the 4 bytes that each takes at least.
+        pdf.resize(pdf.len() + objects * 4, b' ');
+        let newest = pdf.len();
+        let index = format!("0 {objects}");
+        pdf.extend(packed(&index, "/FlateDecode", "", &deflated(&rows)));
+        let xref = root_xref(end(pdf, newest), b"").unwrap();
+        assert_eq!(xref.len(), objects);
+        assert_eq!(numbers(&xref, [4]), [Some(40)]);
+        assert!(!xref.is_rebuilt());
+    }
+
+    #[test]
     fn a_small_file_with_tables_beyond_all_bounds_is_not_read() {
         let zeros = |len| deflated(&vec![0; len]);
         let chain = |data: &[u8], filter: &str, index: &str, streams: usize| {
@@ -2531,9 +2566,13 @@ mod tests {
             ("tables in tables", nested),
         ] {
             let pos = find_last_xref_pos(pdf.as_ref()).unwrap();
-            let mut budget = Budget(Some(1 << 20));
+            let mut budget = Budget {
+                work: Some(1 << 20),
+                table: 1 << 20,
+                objects: 1_000,
+            };
             let read = populate_xref_chain(pdf.as_ref(), pos, &mut XrefMap::default(), &mut budget);
-            assert!(read.is_none() && budget.0.is_none(), "{name}");
+            assert!(read.is_none() && budget.work.is_none(), "{name}");
         }
     }
 }
