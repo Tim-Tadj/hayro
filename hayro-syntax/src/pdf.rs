@@ -179,6 +179,44 @@ mod tests {
     use crate::object::{ObjectIdentifier, Stream};
     use crate::pdf::{Pdf, PdfVersion};
 
+    #[test]
+    fn a_kid_with_kids_is_a_node_and_any_other_is_a_page() {
+        for (kid, pages) in [
+            ("<< /Type /Pages /Kids [4 0 R 5 0 R] >>", 3),
+            ("<< /Kids [4 0 R 5 0 R] >>", 3),
+            ("<< /Type /Page /Kids [4 0 R 5 0 R] >>", 3),
+            ("<< /Type /Odd /Kids 6 0 R >>", 3),
+            ("<< /Kids [] >>", 1),
+            ("<< /Kids [3 0 R 7 0 R] >>", 1),
+            ("<< /Type /Pages >>", 1),
+            ("<< /Type /Page >>", 2),
+            ("<< >>", 2),
+            ("<< /Kids null >>", 2),
+            ("<< /Kids 8 0 R >>", 2),
+        ] {
+            let page = "<< /Type /Page >>";
+            let mut file = b"%PDF-1.7\n".to_vec();
+            for (index, object) in [
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 3 >>",
+                kid,
+                page,
+                page,
+                "[4 0 R 5 0 R]",
+                page,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let object = std::format!("{} 0 obj\n{object}\nendobj\n", index + 1);
+                file.extend(object.bytes());
+            }
+            file.extend(b"trailer\n<< /Root 1 0 R >>\n");
+            let pdf = Pdf::new(file).unwrap();
+            assert_eq!(pdf.pages().len(), pages, "{kid}");
+        }
+    }
+
     /// The bytes of a file whose reads start to panic once `fuse` runs out, as a mapped file
     /// on a drive that went away would.
     #[cfg(feature = "std")]
