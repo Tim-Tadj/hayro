@@ -42,23 +42,20 @@ pub(crate) enum XRefError {
 }
 
 pub(crate) fn root_xref(data: PdfData, password: &[u8]) -> Result<XRef, XRefError> {
-    let mut xref_map = FxHashMap::default();
+    let mut map = MapRepr::default();
     let xref_pos = find_last_xref_pos(data.as_ref()).ok_or(XRefError::Unknown)?;
-    let trailer = populate_xref_impl(data.as_ref(), xref_pos, &mut xref_map)?;
+    let trailer = populate_xref_impl(data.as_ref(), xref_pos, &mut map)?;
 
     XRef::new(
         data.clone(),
-        MapRepr {
-            xref_map,
-            ..MapRepr::default()
-        },
+        map,
         XRefInput::TrailerDictData(trailer),
         password,
     )
 }
 
 pub(crate) fn fallback(data: PdfData, password: &[u8]) -> Option<XRef> {
-    let (mut map, xref_input) = fallback_xref_map(&data, password);
+    let (mut map, xref_input) = fallback_xref_map(&data, password, &[]);
     map.headers = vec![];
 
     if let Some(xref_input) = xref_input {
@@ -68,8 +65,13 @@ pub(crate) fn fallback(data: PdfData, password: &[u8]) -> Option<XRef> {
     }
 }
 
-fn fallback_xref_map<'a>(data: &'a PdfData, password: &[u8]) -> (MapRepr, Option<XRefInput<'a>>) {
-    fallback_xref_map_inner(data, ReaderContext::dummy(), true, password)
+/// Every object in the file, but for the copies before a table that frees their number.
+fn fallback_xref_map<'a>(
+    data: &'a PdfData,
+    password: &[u8],
+    freed: &[Freed],
+) -> (MapRepr, Option<XRefInput<'a>>) {
+    fallback_xref_map_inner(data, ReaderContext::dummy(), true, password, freed)
 }
 
 fn fallback_xref_map_inner<'a>(
@@ -77,6 +79,7 @@ fn fallback_xref_map_inner<'a>(
     mut dummy_ctx: ReaderContext<'a>,
     recurse: bool,
     password: &[u8],
+    freed: &[Freed],
 ) -> (MapRepr, Option<XRefInput<'a>>) {
     let mut xref_map: XrefMap = FxHashMap::default();
     let mut lost = BTreeMap::new();
@@ -85,6 +88,9 @@ fn fallback_xref_map_inner<'a>(
     let mut stream_ids = BTreeSet::new();
     let mut trailer_dicts = vec![];
     let mut root_ref = None;
+    let is_gone = |id: ObjectIdentifier, offset| {
+        freed_by(freed, id.obj_number).is_some_and(|table| offset < table)
+    };
 
     let mut r = Reader::new(data.as_ref());
 
@@ -101,10 +107,12 @@ fn fallback_xref_map_inner<'a>(
                 cloned.skip_white_spaces_and_comments();
                 if cloned.skip::<Object<'_>>(false).is_some() {
                     headers.push((cur_pos, obj_id));
-                    xref_map.insert(obj_id, EntryType::Normal(cur_pos));
+                    if !is_gone(obj_id, cur_pos) {
+                        xref_map.insert(obj_id, EntryType::Normal(cur_pos));
+                    }
                     last_obj = Some((obj_id, cur_pos));
                     dummy_ctx.set_obj_number(obj_id);
-                } else {
+                } else if !is_gone(obj_id, cur_pos) {
                     lost.insert(obj_id, EntryType::Normal(cur_pos));
                 }
             } else {
@@ -156,7 +164,9 @@ fn fallback_xref_map_inner<'a>(
 
                             for (idx, (obj_num, _)) in members.into_iter().flatten().enumerate() {
                                 let id = ObjectIdentifier::new(*obj_num, 0);
-                                if matches!(xref_map.get(&id), Some(EntryType::Normal(_))) {
+                                if is_gone(id, stream_pos)
+                                    || matches!(xref_map.get(&id), Some(EntryType::Normal(_)))
+                                {
                                     continue;
                                 }
 
@@ -258,7 +268,7 @@ fn fallback_xref_map_inner<'a>(
         && let Ok(xref) = XRef::new(data.clone(), map.clone(), input, password)
     {
         let ctx = ReaderContext::new(&xref, false);
-        let (patched_map, _) = fallback_xref_map_inner(data, ctx, false, password);
+        let (patched_map, _) = fallback_xref_map_inner(data, ctx, false, password, freed);
 
         return (patched_map, Some(input));
     }
@@ -426,6 +436,23 @@ impl XRef {
         match &self.0 {
             Inner::Dummy => false,
             Inner::Some(r) => r.map.get().repaired,
+        }
+    }
+
+    /// Whether the table frees the number, so that there is no such object whatever the file has.
+    pub fn is_freed(&self, number: u32) -> bool {
+        let Inner::Some(r) = &self.0 else {
+            return false;
+        };
+        let map = r.map.get();
+        freed_by(&map.freed, number).is_some() && !map.regained.contains(&number)
+    }
+
+    /// Whether a repair kept an object that the table frees, as a copy of it follows the table.
+    pub fn has_regained(&self) -> bool {
+        match &self.0 {
+            Inner::Dummy => false,
+            Inner::Some(r) => !r.map.get().regained.is_empty(),
         }
     }
 
@@ -624,8 +651,12 @@ impl XRef {
             return;
         }
 
-        let (mut map, _) = fallback_xref_map(r.data.get(), &r.password);
+        let (mut map, _) = fallback_xref_map(r.data.get(), &r.password, &locked.freed);
         let scanned = core::mem::take(&mut map.headers);
+        map.regained = (map.xref_map.keys().chain(map.lost.keys()))
+            .map(|id| id.obj_number)
+            .filter(|number| freed_by(&locked.freed, *number).is_some())
+            .collect();
         let reader_at = |offset, len| {
             let data = r.data.get().as_ref().get(offset..)?;
             Some(Reader::new(&data[..data.len().min(len)]))
@@ -729,6 +760,7 @@ impl XRef {
             repaired: true,
             ..MapRepr::default()
         }));
+        map.freed = core::mem::take(&mut locked.freed);
         *locked = map;
     }
 
@@ -935,6 +967,24 @@ struct MapRepr {
     misnumbered: BTreeSet<usize>,
     /// Where a scan of the file found an object that parses, for the repair only.
     headers: Vec<(usize, ObjectIdentifier)>,
+    /// In order of the numbers, which no two share.
+    freed: Vec<Freed>,
+    /// Freed numbers of which a repair found a copy after the table.
+    regained: BTreeSet<u32>,
+}
+
+/// Object numbers in a row whose newest row, in the table at an offset, has no object.
+#[derive(Debug, Clone)]
+struct Freed {
+    first: u32,
+    last: u32,
+    table: usize,
+}
+
+/// The offset of the table that frees the number.
+fn freed_by(freed: &[Freed], number: u32) -> Option<usize> {
+    let run = freed.get(freed.partition_point(|run| run.last < number))?;
+    (run.first <= number).then_some(run.table)
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -1102,8 +1152,9 @@ struct Listed<'a> {
     map: &'a mut XrefMap,
     /// A bit for each object number that has its row.
     numbers: Vec<u64>,
-    /// The numbers that rows without an object took, if they are noted.
-    freed: Option<Vec<u32>>,
+    freed: Vec<Freed>,
+    /// Where the table being read is, or the later of it and its `XRefStm`.
+    table: usize,
 }
 
 impl<'a> Listed<'a> {
@@ -1111,7 +1162,8 @@ impl<'a> Listed<'a> {
         Self {
             map,
             numbers: vec![],
-            freed: None,
+            freed: vec![],
+            table: 0,
         }
     }
 
@@ -1128,11 +1180,19 @@ impl<'a> Listed<'a> {
 
     /// A row that says there is no object of this number, whatever older tables list.
     fn add_none(&mut self, number: u32, budget: &Budget) {
-        if number <= budget.number
-            && self.take(number)
-            && let Some(freed) = &mut self.freed
-        {
-            freed.push(number);
+        if number > budget.number || !self.take(number) {
+            return;
+        }
+        let table = self.table;
+        match self.freed.last_mut() {
+            Some(run) if run.table == table && run.last.checked_add(1) == Some(number) => {
+                run.last = number;
+            }
+            _ => self.freed.push(Freed {
+                first: number,
+                last: number,
+                table,
+            }),
         }
     }
 
@@ -1145,20 +1205,27 @@ impl<'a> Listed<'a> {
         stream: usize,
         budget: &mut Budget,
     ) -> Option<()> {
-        self.freed = Some(vec![]);
-        self.add_section(data, table, budget)?;
-        let freed = self.freed.take()?;
-        for number in &freed {
-            self.numbers[*number as usize / 64] &= !(1 << (number % 64));
+        self.table = table.max(stream);
+        let older = self.freed.len();
+        self.read(data, table, budget)?;
+        let freed = self.freed.split_off(older);
+        let numbers = || freed.iter().flat_map(|run| run.first..=run.last);
+        for number in numbers() {
+            self.numbers[number as usize / 64] &= !(1 << (number % 64));
         }
-        self.add_section(data, stream, budget)?;
-        for number in freed {
-            self.take(number);
+        self.read(data, stream, budget)?;
+        for number in numbers() {
+            self.add_none(number, budget);
         }
         Some(())
     }
 
     fn add_section(&mut self, data: &[u8], start: usize, budget: &mut Budget) -> Option<()> {
+        self.table = start;
+        self.read(data, start, budget)
+    }
+
+    fn read(&mut self, data: &[u8], start: usize, budget: &mut Budget) -> Option<()> {
         let mut reader = Reader::new(data);
         reader.jump(start);
         if is_xref_stream(&reader) {
@@ -1188,10 +1255,10 @@ impl<'a> Listed<'a> {
 fn populate_xref_impl<'a>(
     data: &'a [u8],
     pos: usize,
-    xref_map: &mut XrefMap,
+    map: &mut MapRepr,
 ) -> Result<&'a [u8], XRefError> {
     let mut budget = Budget::new(data.len());
-    let trailer = populate_xref_chain(data, pos, xref_map, &mut budget);
+    let trailer = populate_xref_chain(data, pos, map, &mut budget);
     trailer.ok_or(match budget.work {
         Some(_) => XRefError::Unknown,
         None => XRefError::TooLarge,
@@ -1201,7 +1268,7 @@ fn populate_xref_impl<'a>(
 fn populate_xref_chain<'a>(
     data: &'a [u8],
     pos: usize,
-    xref_map: &mut XrefMap,
+    map: &mut MapRepr,
     budget: &mut Budget,
 ) -> Option<&'a [u8]> {
     let mut newest = None;
@@ -1233,13 +1300,15 @@ fn populate_xref_chain<'a>(
         next = position(&trailer, PREV)?;
     }
 
-    let mut listed = Listed::new(xref_map);
+    let mut listed = Listed::new(&mut map.xref_map);
     for (start, stream) in sections {
         match stream {
             Some(stream) => listed.add_hybrid(data, start, stream, budget)?,
             None => listed.add_section(data, start, budget)?,
         }
     }
+    map.freed = listed.freed;
+    map.freed.sort_unstable_by_key(|run| run.first);
 
     newest
 }
@@ -1699,9 +1768,9 @@ mod tests {
             .as_bytes(),
         );
 
-        let mut xref_map = FxHashMap::default();
+        let mut map = MapRepr::default();
         let xref_pos = find_last_xref_pos(pdf.as_ref()).unwrap();
-        let _result = populate_xref_impl(pdf.as_ref(), xref_pos, &mut xref_map);
+        let _result = populate_xref_impl(pdf.as_ref(), xref_pos, &mut map);
     }
 
     #[test]
@@ -2296,7 +2365,7 @@ mod tests {
         assert_eq!(places, expected);
         // Without the table, only what the file itself shows.
         let data = pdf.clone().into_bytes().into();
-        let (map, _) = fallback_xref_map(&data, b"");
+        let (map, _) = fallback_xref_map(&data, b"", &[]);
         assert!(map.lost.into_keys().eq([id(5), id(7)]));
     }
 
@@ -2570,9 +2639,43 @@ mod tests {
                 pdf.extend(format!("xref\n{table}{trailer}").bytes());
             }
             let xref = root_xref(end(pdf, newest), b"").unwrap();
-            assert_eq!(numbers(&xref, [4, 5]), [Some(40), expected], "{name}");
             let id = ObjectIdentifier::new(5, 0);
             assert!(!xref.may_have_lost(id) && !xref.is_rebuilt(), "{name}");
+            for _ in 0..2 {
+                assert_eq!(numbers(&xref, [4, 5]), [Some(40), expected], "{name}");
+                assert_eq!(xref.is_freed(5), expected.is_none(), "{name}");
+                assert!(!xref.is_freed(4) && !xref.is_freed(u32::MAX), "{name}");
+                assert!(!xref.has_regained(), "{name}");
+                xref.repair();
+            }
+            assert!(xref.is_rebuilt(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_repair_keeps_a_freed_object_that_is_written_after_the_table() {
+        let packed = "<< /Type /ObjStm /N 1 /First 4 /Length 6 >>\nstream\n5 0 52\nendstream";
+        for (number, body, read) in [
+            (5, "52", Some(52)),
+            (8, packed, Some(52)),
+            (5, "<< /A", None),
+        ] {
+            let (mut pdf, mut entries) = start();
+            entries.push(put(&mut pdf, 5, 50));
+            let oldest = put_table(&mut pdf, &entries, "");
+            let newest = pdf.len();
+            let trailer = format!("trailer\n<< /Size 10 /Root 1 0 R /Prev {oldest} >>\n");
+            // Object 6 is freed, too, and has no other copy.
+            pdf.extend(format!("xref\n5 2\n{0}{0}{trailer}", "0000000000 00001 f \n").bytes());
+            put(&mut pdf, number, body);
+            let xref = root_xref(end(pdf, newest), b"").unwrap();
+            assert!(xref.is_freed(5) && !xref.has_regained(), "{body}");
+            xref.repair();
+            assert_eq!(numbers(&xref, [4, 5]), [Some(40), read], "{body}");
+            let id = ObjectIdentifier::new(5, 0);
+            assert_eq!(xref.may_have_lost(id), read.is_none(), "{body}");
+            assert!(!xref.is_freed(5) && xref.is_freed(6), "{body}");
+            assert!(xref.has_regained(), "{body}");
         }
     }
 
@@ -2830,7 +2933,7 @@ mod tests {
                 objects: 1_000,
                 number: highest_object_number(0),
             };
-            let read = populate_xref_chain(pdf.as_ref(), pos, &mut XrefMap::default(), &mut budget);
+            let read = populate_xref_chain(pdf.as_ref(), pos, &mut MapRepr::default(), &mut budget);
             assert!(read.is_none() && budget.work.is_none(), "{name}");
         }
     }
