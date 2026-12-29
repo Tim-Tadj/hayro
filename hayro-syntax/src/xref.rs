@@ -1023,6 +1023,15 @@ impl XRefEntry {
     }
 }
 
+/// The highest object number that is read in a file of `len` bytes: a table that lists a higher
+/// one is [`LoadPdfError::TooLarge`](crate::LoadPdfError::TooLarge).
+pub fn highest_object_number(len: usize) -> u32 {
+    /// The highest that the specification allows.
+    const SPECIFIED: usize = 8_388_607;
+    let highest = Budget::objects(len).max(SPECIFIED);
+    u32::try_from(highest).unwrap_or(u32::MAX)
+}
+
 /// Bounds what reading the tables can cost, far above what a sound file needs.
 struct Budget {
     /// Bytes left to read and unpack, `None` once a limit is passed.
@@ -1030,6 +1039,8 @@ struct Budget {
     /// Bytes that one table may unpack to.
     table: usize,
     objects: usize,
+    /// The highest object number.
+    number: u32,
 }
 
 impl Budget {
@@ -1043,8 +1054,6 @@ impl Budget {
     /// The same number of objects in rows of 32 bytes.
     const MAX_TABLE: usize = 256 << 20;
     const OBJECTS: usize = 1 << 20;
-    /// The highest object number that the specification allows.
-    const NUMBER: usize = 8_388_607;
     /// What a row costs at least, as the time to read one hardly depends on its length.
     const ROW: u64 = 16;
 
@@ -1053,9 +1062,14 @@ impl Budget {
         Self {
             work: Some(Self::WORK.max(scaled as u64)),
             table: scaled.clamp(Self::TABLE, Self::MAX_TABLE),
-            // Even packed, an object takes more than 3 bytes.
-            objects: (len / 3).max(Self::OBJECTS),
+            objects: Self::objects(len),
+            number: highest_object_number(len),
         }
+    }
+
+    fn objects(len: usize) -> usize {
+        // Even packed, an object takes more than 3 bytes.
+        (len / 3).max(Self::OBJECTS)
     }
 
     fn take(&mut self, amount: u64) -> Option<()> {
@@ -1096,12 +1110,12 @@ impl<'a> Listed<'a> {
 
     /// Lists an object, unless its number already has a row, whatever the generation.
     fn add(&mut self, id: ObjectIdentifier, entry: EntryType, budget: &mut Budget) -> Option<()> {
-        let number = id.obj_number as usize;
-        if number > budget.objects.max(Budget::NUMBER) {
+        if id.obj_number > budget.number {
             budget.work = None;
             return None;
         }
 
+        let number = id.obj_number as usize;
         let (word, bit) = (number / 64, 1 << (number % 64));
         if word >= self.numbers.len() {
             self.numbers.resize(word + 1, 0);
@@ -2516,15 +2530,17 @@ mod tests {
 
     #[test]
     fn a_small_file_can_have_any_object_number_that_the_specification_allows() {
-        for number in [2_000_000, Budget::NUMBER, Budget::NUMBER + 1] {
+        let highest = highest_object_number(0);
+        assert_eq!(highest, 8_388_607);
+        for number in [2_000_000, highest, highest + 1] {
             let (mut pdf, mut entries) = start();
-            entries.push(put(&mut pdf, number, 50));
+            entries.push(put(&mut pdf, number as usize, 50));
             let newest = put_table(&mut pdf, &entries, "");
             let read = root_xref(end(pdf, newest), b"");
-            if number > Budget::NUMBER {
+            if number > highest {
                 assert!(matches!(read, Err(XRefError::TooLarge)), "{number}");
             } else {
-                assert_eq!(numbers(&read.unwrap(), [number as u32]), [Some(50)]);
+                assert_eq!(numbers(&read.unwrap(), [number]), [Some(50)]);
             }
         }
     }
@@ -2695,6 +2711,7 @@ mod tests {
                 work: Some(1 << 20),
                 table: 1 << 20,
                 objects: 1_000,
+                number: highest_object_number(0),
             };
             let read = populate_xref_chain(pdf.as_ref(), pos, &mut XrefMap::default(), &mut budget);
             assert!(read.is_none() && budget.work.is_none(), "{name}");
