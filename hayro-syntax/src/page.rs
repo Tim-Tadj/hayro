@@ -148,11 +148,15 @@ fn resolve_pages<'a>(
             continue;
         };
 
-        // Lenient: `Kids` make a node, and without them a missing or unknown `Type` is a page
-        // (corpus 0083781).
-        if let Some(child) = PageTreeFrame::new(&dict, frame.ctx.clone()) {
+        // Lenient: `Kids` make a node, but for empty ones of a page with content, and without them
+        // a missing or unknown `Type` is a page (corpus 0083781).
+        let kind = dict.get::<Name<'_>>(TYPE);
+        let is_page = kind.as_deref() == Some(PAGE)
+            && dict.contains_key(CONTENTS)
+            && (dict.get::<Array<'a>>(KIDS)).is_none_or(|kids| kids.raw_iter().next().is_none());
+        if !is_page && let Some(child) = PageTreeFrame::new(&dict, frame.ctx.clone()) {
             stack.push(child);
-        } else if dict.get::<Name<'_>>(TYPE).as_deref() != Some(PAGES)
+        } else if kind.as_deref() != Some(PAGES)
             && let Some(page) = Page::new(&dict, &frame.ctx, reader_ctx, false)
         {
             entries.push(page);
