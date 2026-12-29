@@ -448,7 +448,8 @@ impl XRef {
         freed_by(&map.freed, number).is_some() && !map.regained.contains(&number)
     }
 
-    /// Whether a repair kept an object that the table frees, as a copy of it follows the table.
+    /// Whether a repair kept an object that a table frees, as a copy of it follows the table or the
+    /// table leads to other objects than it says.
     pub fn has_regained(&self) -> bool {
         match &self.0 {
             Inner::Dummy => false,
@@ -651,34 +652,32 @@ impl XRef {
             return;
         }
 
-        let (mut map, _) = fallback_xref_map(r.data.get(), &r.password, &locked.freed);
+        let data = r.data.get().as_ref();
+        let misleading = r.misleading_tables(&locked);
+        let (doubted, sound): (Vec<_>, Vec<_>) =
+            (locked.freed.iter().cloned()).partition(|run| misleading.contains(&run.table));
+
+        let (mut map, _) = fallback_xref_map(r.data.get(), &r.password, &sound);
         let scanned = core::mem::take(&mut map.headers);
         map.regained = (map.xref_map.keys().chain(map.lost.keys()))
             .map(|id| id.obj_number)
-            .filter(|number| freed_by(&locked.freed, *number).is_some())
+            .filter(|number| [&sound, &doubted].map(|runs| freed_by(runs, *number)) != [None; 2])
             .collect();
-        let reader_at = |offset, len| {
-            let data = r.data.get().as_ref().get(offset..)?;
-            Some(Reader::new(&data[..data.len().min(len)]))
-        };
+        map.freed = sound;
         let table = &locked.xref_map;
 
-        // The scan misses a header that follows `endobj` directly or an unclosed dictionary. Many
-        // entries can lead into one long number, so only a short header is read.
-        const MAX_HEADER_LEN: usize = 64;
+        // The scan misses a header that follows `endobj` directly or an unclosed dictionary.
         let scanned_at = |offset| {
             let at = scanned.binary_search_by_key(&offset, |(at, _)| *at).ok()?;
             Some(scanned[at].1)
         };
-        let header_at = |offset| {
-            scanned_at(offset).or_else(|| {
-                reader_at(offset, MAX_HEADER_LEN)?.read_without_context::<ObjectIdentifier>()
-            })
-        };
+        let header_at = |offset| scanned_at(offset).or_else(|| object_header(data, offset));
         let is_readable = |offset| {
             scanned_at(offset).is_some()
-                || reader_at(offset, usize::MAX)
-                    .is_some_and(|mut r| r.skip::<IndirectObject<Object<'_>>>(false).is_some())
+                || data.get(offset..).is_some_and(|data| {
+                    let mut r = Reader::new(data);
+                    r.skip::<IndirectObject<Object<'_>>>(false).is_some()
+                })
         };
 
         // A header with the number of an object that the table has elsewhere is a wrong one.
@@ -760,7 +759,6 @@ impl XRef {
             repaired: true,
             ..MapRepr::default()
         }));
-        map.freed = core::mem::take(&mut locked.freed);
         *locked = map;
     }
 
@@ -913,6 +911,14 @@ impl XRef {
     }
 }
 
+/// Many rows can lead into one long number, so only a short header is read.
+const MAX_HEADER_LEN: usize = 64;
+
+fn object_header(data: &[u8], at: usize) -> Option<ObjectIdentifier> {
+    let data = data.get(at..)?;
+    Reader::new(&data[..data.len().min(MAX_HEADER_LEN)]).read_without_context()
+}
+
 #[derive(Debug, Copy, Clone)]
 pub(crate) enum XRefInput<'a> {
     TrailerDictData(&'a [u8]),
@@ -969,7 +975,8 @@ struct MapRepr {
     headers: Vec<(usize, ObjectIdentifier)>,
     /// In order of the numbers, which no two share.
     freed: Vec<Freed>,
-    /// Freed numbers of which a repair found a copy after the table.
+    /// Freed numbers of which a repair kept a copy: one after the table, or any if the table leads
+    /// to other objects than it says.
     regained: BTreeSet<u32>,
 }
 
@@ -1026,6 +1033,69 @@ impl SomeRepr {
             before: Arc::default(),
             ..self.clone()
         })))
+    }
+
+    /// The offsets of the tables with free rows that have another row that leads to an object of
+    /// another number: the free ones could mean other objects, too.
+    fn misleading_tables(&self, map: &MapRepr) -> BTreeSet<usize> {
+        let data = self.data.get().as_ref();
+        let mut budget = Budget::new(data.len());
+        // The table is locked, so object streams are read through a copy of it.
+        let mut copy = None;
+        let mut leads_astray = |table| {
+            let mut rows = XrefMap::default();
+            let is_read = Listed::new(&mut rows).add_section(data, table, &mut budget);
+            let headers = rows.len().saturating_mul(MAX_HEADER_LEN) as u64;
+            if is_read.is_none() || budget.take(headers).is_none() {
+                return true;
+            }
+
+            let mut packed = BTreeMap::<_, Vec<_>>::new();
+            for (id, entry) in &rows {
+                match *entry {
+                    EntryType::Normal(at) => {
+                        if object_header(data, at).is_some_and(|header| header != *id) {
+                            return true;
+                        }
+                    }
+                    EntryType::ObjStream(stream, index) => {
+                        let members = packed.entry(stream).or_default();
+                        members.push((index, id.obj_number));
+                    }
+                    EntryType::StreamCopy(..) => {}
+                }
+            }
+            packed.into_iter().any(|(stream, members)| {
+                let copy = copy.get_or_insert_with(|| {
+                    let unpacked = (map.xref_map.iter())
+                        .filter(|(_, entry)| matches!(entry, EntryType::Normal(_)))
+                        .map(|(id, entry)| (*id, *entry));
+                    self.with_map(MapRepr {
+                        xref_map: unpacked.collect(),
+                        repaired: true,
+                        ..MapRepr::default()
+                    })
+                });
+                let stream = copy
+                    .get::<Stream<'_>>(ObjectIdentifier::new(stream, 0))
+                    .and_then(|stream| ObjectStream::new(&stream));
+                stream.is_some_and(|stream| {
+                    members.iter().any(|(index, number)| {
+                        stream
+                            .obj_number(*index)
+                            .is_some_and(|found| found != *number)
+                    })
+                })
+            })
+        };
+
+        // There is no object 0, which nearly every file frees.
+        let runs = map.freed.iter().filter(|run| run.last > 0);
+        let tables: BTreeSet<_> = runs.map(|run| run.table).collect();
+        tables
+            .into_iter()
+            .filter(|table| leads_astray(*table))
+            .collect()
     }
 }
 
@@ -1153,7 +1223,7 @@ struct Listed<'a> {
     /// A bit for each object number that has its row.
     numbers: Vec<u64>,
     freed: Vec<Freed>,
-    /// Where the table being read is, or the later of it and its `XRefStm`.
+    /// Where the table or stream being read is.
     table: usize,
 }
 
@@ -1205,15 +1275,15 @@ impl<'a> Listed<'a> {
         stream: usize,
         budget: &mut Budget,
     ) -> Option<()> {
-        self.table = table.max(stream);
         let older = self.freed.len();
-        self.read(data, table, budget)?;
+        self.add_section(data, table, budget)?;
         let freed = self.freed.split_off(older);
         let numbers = || freed.iter().flat_map(|run| run.first..=run.last);
         for number in numbers() {
             self.numbers[number as usize / 64] &= !(1 << (number % 64));
         }
-        self.read(data, stream, budget)?;
+        self.add_section(data, stream, budget)?;
+        self.table = table;
         for number in numbers() {
             self.add_none(number, budget);
         }
@@ -1222,10 +1292,6 @@ impl<'a> Listed<'a> {
 
     fn add_section(&mut self, data: &[u8], start: usize, budget: &mut Budget) -> Option<()> {
         self.table = start;
-        self.read(data, start, budget)
-    }
-
-    fn read(&mut self, data: &[u8], start: usize, budget: &mut Budget) -> Option<()> {
         let mut reader = Reader::new(data);
         reader.jump(start);
         if is_xref_stream(&reader) {
@@ -2655,19 +2721,30 @@ mod tests {
     #[test]
     fn a_repair_keeps_a_freed_object_that_is_written_after_the_table() {
         let packed = "<< /Type /ObjStm /N 1 /First 4 /Length 6 >>\nstream\n5 0 52\nendstream";
-        for (number, body, read) in [
-            (5, "52", Some(52)),
-            (8, packed, Some(52)),
-            (5, "<< /A", None),
+        for (number, body, read, has_later_stream) in [
+            (5, "52", Some(52), false),
+            (5, "52", Some(52), true),
+            (8, packed, Some(52), false),
+            (5, "<< /A", None, false),
         ] {
             let (mut pdf, mut entries) = start();
             entries.push(put(&mut pdf, 5, 50));
             let oldest = put_table(&mut pdf, &entries, "");
             let newest = pdf.len();
-            let trailer = format!("trailer\n<< /Size 10 /Root 1 0 R /Prev {oldest} >>\n");
+            let hidden = if has_later_stream {
+                "/XRefStm 0000000000"
+            } else {
+                ""
+            };
+            let trailer = format!("trailer\n<< /Size 10 /Root 1 0 R /Prev {oldest} {hidden} >>\n");
             // Object 6 is freed, too, and has no other copy.
             pdf.extend(format!("xref\n5 2\n{0}{0}{trailer}", "0000000000 00001 f \n").bytes());
             put(&mut pdf, number, body);
+            if has_later_stream {
+                let stream = put_stream(&mut pdf, &[], "");
+                let at = findr_needle(&pdf, b"/XRefStm ").unwrap() + 9;
+                pdf[at..at + 10].copy_from_slice(format!("{stream:010}").as_bytes());
+            }
             let xref = root_xref(end(pdf, newest), b"").unwrap();
             assert!(xref.is_freed(5) && !xref.has_regained(), "{body}");
             xref.repair();
@@ -2676,6 +2753,68 @@ mod tests {
             assert_eq!(xref.may_have_lost(id), read.is_none(), "{body}");
             assert!(!xref.is_freed(5) && xref.is_freed(6), "{body}");
             assert!(xref.has_regained(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_repair_goes_by_no_free_row_of_a_table_that_leads_to_other_objects() {
+        const FREE: usize = 0;
+        const NOWHERE: usize = 3;
+        type Row = (usize, usize);
+        let cases: [(&str, &[&[Row]], bool); 5] = [
+            ("another object", &[&[(5, FREE), (4, 1)]], true),
+            ("no object", &[&[(5, FREE), (6, NOWHERE)]], false),
+            ("the right object", &[&[(5, FREE), (4, 4)]], false),
+            (
+                "another object, hidden by a newer table",
+                &[&[(5, FREE), (4, 1)], &[(4, 4)]],
+                true,
+            ),
+            (
+                "the right object, after a table that does not",
+                &[&[(4, 1)], &[(5, FREE), (4, 4)]],
+                false,
+            ),
+        ];
+        let is_kept = |name: &str, pdf, newest, is_kept: bool| {
+            let xref = root_xref(end(pdf, newest), b"").unwrap();
+            xref.repair();
+            let five = is_kept.then_some(50);
+            assert_eq!(numbers(&xref, [4, 5]), [Some(40), five], "{name}");
+            assert_eq!(xref.is_freed(5), !is_kept, "{name}");
+            assert_eq!(xref.has_regained(), is_kept, "{name}");
+        };
+        for (name, tables, kept) in cases {
+            let (mut pdf, mut entries) = start();
+            entries.push(put(&mut pdf, 5, 50));
+            let mut newest = put_table(&mut pdf, &entries, "");
+            for rows in tables {
+                let rows = rows.iter().map(|&(number, to)| {
+                    let at = entries.iter().find(|(number, _)| *number == to);
+                    let at = at.map_or(to, |(_, at)| *at);
+                    let kind = if to == FREE { 'f' } else { 'n' };
+                    format!("{number} 1\n{at:010} 00000 {kind} \n")
+                });
+                let rows: String = rows.collect();
+                let trailer = format!("<< /Size 10 /Root 1 0 R /Prev {newest} >>");
+                newest = pdf.len();
+                pdf.extend(format!("xref\n{rows}trailer\n{trailer}\n").bytes());
+            }
+            is_kept(name, pdf, newest, kept);
+        }
+        for (name, index, kept) in [("packed", 0, false), ("another object, packed", 1, true)] {
+            let (mut pdf, mut entries) = start();
+            entries.push(put(&mut pdf, 5, 50));
+            let oldest = put_table(&mut pdf, &entries, "");
+            let members =
+                "<< /Type /ObjStm /N 2 /First 8 /Length 13 >>\nstream\n6 0 7 3 61 71\nendstream";
+            let (_, at) = put(&mut pdf, 8, members);
+            let newest = pdf.len();
+            let dict =
+                format!("/W [1 2 1] /Index [5 2 8 1] /Filter /ASCIIHexDecode /Prev {oldest}");
+            let rows = format!("00 0000 00 02 0008 {index:02} 01 {at:04x} 00>");
+            pdf.extend(section(&dict, rows.as_bytes()));
+            is_kept(name, pdf, newest, kept);
         }
     }
 

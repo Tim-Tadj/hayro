@@ -221,6 +221,36 @@ mod tests {
         }
     }
 
+    /// The free row of object 0 frees object 1, which is a page or what one shows.
+    #[test]
+    fn a_table_with_every_row_one_number_too_high_hides_nothing() {
+        let shown = "<< /Length 6 >>\nstream\n0 0 m \nendstream";
+        let page = |shown| std::format!("<< /Type /Page /Contents {shown} 0 R >>");
+        let list = |first| std::format!("<< /Type /Pages /Kids [{first} 0 R 4 0 R] /Count 2 >>");
+        for objects in [
+            [page(5), list(1), page(5), shown.into()],
+            [shown.into(), list(5), page(1), page(1)],
+        ] {
+            let mut file = b"%PDF-1.7\n".to_vec();
+            let mut rows = "0000000000 65535 f \n".to_owned();
+            let [first, others @ ..] = objects;
+            let catalog = "<< /Type /Catalog /Pages 3 0 R >>".into();
+            for (index, object) in [first, catalog].into_iter().chain(others).enumerate() {
+                rows += &std::format!("{:010} 00000 n \n", file.len());
+                file.extend(std::format!("{} 0 obj\n{object}\nendobj\n", index + 1).bytes());
+            }
+            let table = file.len();
+            let end = std::format!(
+                "xref\n1 6\n{rows}trailer\n<< /Size 6 /Root 2 0 R >>\nstartxref\n{table}\n%%EOF"
+            );
+            file.extend(end.bytes());
+            let pdf = Pdf::new(file).unwrap();
+            let shown = pdf.pages().iter().map(|page| page.page_stream());
+            assert!(shown.eq([Some(&b"0 0 m "[..]); 2]));
+            assert!(pdf.xref().has_regained());
+        }
+    }
+
     /// The bytes of a file whose reads start to panic once `fuse` runs out, as a mapped file
     /// on a drive that went away would.
     #[cfg(feature = "std")]
