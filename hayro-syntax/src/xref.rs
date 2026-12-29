@@ -1013,7 +1013,11 @@ impl XRefEntry {
         let offset = parse_u32(&data[0..10])? as usize;
         let gen_number = i32::try_from(parse_u32(&data[11..16])?).ok()?;
 
-        let used = data[17] == b'n';
+        let used = match data[17] {
+            b'n' => true,
+            b'f' => false,
+            _ => return None,
+        };
 
         Some(Self {
             offset,
@@ -1098,6 +1102,8 @@ struct Listed<'a> {
     map: &'a mut XrefMap,
     /// A bit for each object number that has its row.
     numbers: Vec<u64>,
+    /// The numbers that rows without an object took, if they are noted.
+    freed: Option<Vec<u32>>,
 }
 
 impl<'a> Listed<'a> {
@@ -1105,6 +1111,60 @@ impl<'a> Listed<'a> {
         Self {
             map,
             numbers: vec![],
+            freed: None,
+        }
+    }
+
+    /// Whether the number had no row yet. From here on, it has.
+    fn take(&mut self, number: u32) -> bool {
+        let (word, bit) = (number as usize / 64, 1 << (number % 64));
+        if word >= self.numbers.len() {
+            self.numbers.resize(word + 1, 0);
+        }
+        let is_new = self.numbers[word] & bit == 0;
+        self.numbers[word] |= bit;
+        is_new
+    }
+
+    /// A row that says there is no object of this number, whatever older tables list.
+    fn add_none(&mut self, number: u32, budget: &Budget) {
+        if number <= budget.number
+            && self.take(number)
+            && let Some(freed) = &mut self.freed
+        {
+            freed.push(number);
+        }
+    }
+
+    /// Reads a table, then the stream its `XRefStm` names. That holds what the table frees for
+    /// readers that don't know xref streams.
+    fn add_hybrid(
+        &mut self,
+        data: &[u8],
+        table: usize,
+        stream: usize,
+        budget: &mut Budget,
+    ) -> Option<()> {
+        self.freed = Some(vec![]);
+        self.add_section(data, table, budget)?;
+        let freed = self.freed.take()?;
+        for number in &freed {
+            self.numbers[*number as usize / 64] &= !(1 << (number % 64));
+        }
+        self.add_section(data, stream, budget)?;
+        for number in freed {
+            self.take(number);
+        }
+        Some(())
+    }
+
+    fn add_section(&mut self, data: &[u8], start: usize, budget: &mut Budget) -> Option<()> {
+        let mut reader = Reader::new(data);
+        reader.jump(start);
+        if is_xref_stream(&reader) {
+            populate_from_xref_stream(&mut reader, self, budget)
+        } else {
+            populate_from_xref_table(&mut reader, self, budget)
         }
     }
 
@@ -1115,13 +1175,7 @@ impl<'a> Listed<'a> {
             return None;
         }
 
-        let number = id.obj_number as usize;
-        let (word, bit) = (number / 64, 1 << (number % 64));
-        if word >= self.numbers.len() {
-            self.numbers.resize(word + 1, 0);
-        }
-        if self.numbers[word] & bit == 0 {
-            self.numbers[word] |= bit;
+        if self.take(id.obj_number) {
             self.map.insert(id, entry);
         }
         if self.map.len() > budget.objects {
@@ -1163,29 +1217,27 @@ fn populate_xref_chain<'a>(
         }
         let (trailer, is_stream) = read_section(data, start, budget)?;
         newest.get_or_insert(trailer.data());
-        if found.insert(start) {
-            sections.push(start);
-        }
+        let is_new = found.insert(start);
 
         // In hybrid files, `XRefStm` entries override `Prev` ones. The `Prev` of that stream has
         // no meaning.
+        let mut stream = None;
         if !is_stream && let Some(pos) = position(&trailer, XREF_STM)? {
-            let start = section_start(data, pos, budget)?;
-            if found.insert(start) {
-                sections.push(start);
-            }
+            stream = Some(section_start(data, pos, budget)?).filter(|start| found.insert(*start));
+        }
+        if is_new {
+            sections.push((start, stream));
+        } else if let Some(stream) = stream {
+            sections.push((stream, None));
         }
         next = position(&trailer, PREV)?;
     }
 
     let mut listed = Listed::new(xref_map);
-    for start in sections {
-        let mut reader = Reader::new(data);
-        reader.jump(start);
-        if is_xref_stream(&reader) {
-            populate_from_xref_stream(&mut reader, &mut listed, budget)?;
-        } else {
-            populate_from_xref_table(&mut reader, &mut listed, budget)?;
+    for (start, stream) in sections {
+        match stream {
+            Some(stream) => listed.add_hybrid(data, start, stream, budget)?,
+            None => listed.add_section(data, start, budget)?,
         }
     }
 
@@ -1273,6 +1325,8 @@ fn populate_from_xref_table(
                     EntryType::Normal(entry.offset),
                     budget,
                 )?;
+            } else {
+                listed.add_none(obj_number, budget);
             }
         }
     }
@@ -1289,40 +1343,20 @@ fn populate_from_xref_stream(
         .read_with_context::<IndirectObject<Stream<'_>>>(&ReaderContext::dummy())?
         .get();
 
-    let size = stream.dict().get::<u32>(SIZE)?;
-
-    let [f1_len, f2_len, f3_len] = stream.dict().get::<[u8; 3]>(W)?;
-
-    if f2_len == 0 || f2_len > size_of::<u64>() as u8 {
+    let widths = stream.dict().get::<[u8; 3]>(W)?;
+    if widths[1] == 0 || widths.iter().any(|width| *width > 8) {
         return None;
     }
+    let subsections = xref_stream_index(stream.dict())?;
 
     let xref_data = budget.decode(&stream)?;
     let mut xref_reader = Reader::new(xref_data.as_ref());
-
-    if let Some(arr) = stream.dict().get::<Array<'_>>(INDEX) {
-        let iter = arr.iter::<(u32, u32)>();
-
-        for (start, num_elements) in iter {
-            xref_stream_subsection(
-                &mut xref_reader,
-                start,
-                num_elements,
-                f1_len,
-                f2_len,
-                f3_len,
-                listed,
-                budget,
-            )?;
-        }
-    } else {
+    for (start, num_elements) in subsections {
         xref_stream_subsection(
             &mut xref_reader,
-            0,
-            size,
-            f1_len,
-            f2_len,
-            f3_len,
+            start,
+            num_elements,
+            widths,
             listed,
             budget,
         )?;
@@ -1331,98 +1365,65 @@ fn populate_from_xref_stream(
     Some(())
 }
 
-fn xref_stream_num(data: &[u8]) -> Option<u32> {
-    Some(match data.len() {
-        0 => return None,
-        1 => u8::from_be(data[0]) as u32,
-        2 => u16::from_be_bytes(data[0..2].try_into().ok()?) as u32,
-        3 => u32::from_be_bytes([0, data[0], data[1], data[2]]),
-        4 => u32::from_be_bytes(data[0..4].try_into().ok()?),
-        8 => {
-            if let Ok(num) = u32::try_from(u64::from_be_bytes(data[0..8].try_into().ok()?)) {
-                return Some(num);
-            } else {
-                return None;
-            }
-        }
-        _n => {
-            return None;
-        }
-    })
+/// The first object number of each subsection and the number of its rows.
+fn xref_stream_index(dict: &Dict<'_>) -> Option<Vec<(u32, u32)>> {
+    let size = dict.get::<u32>(SIZE)?;
+    let index = match dict.get::<Object<'_>>(INDEX) {
+        Some(Object::Array(index)) => index,
+        Some(Object::Null(_)) => return Some(vec![(0, size)]),
+        None if !dict.contains_key(INDEX) => return Some(vec![(0, size)]),
+        _ => return None,
+    };
+
+    let mut numbers = index.items().map(|(_, item)| match item? {
+        MaybeRef::NotRef(number) => u32::try_from(number).ok(),
+        MaybeRef::Ref(_) => None,
+    });
+    let mut subsections = vec![];
+    while let Some(start) = numbers.next() {
+        subsections.push((start?, numbers.next()??));
+    }
+    Some(subsections)
 }
 
-fn xref_stream_subsection<'a>(
-    xref_reader: &mut Reader<'a>,
+fn xref_stream_subsection(
+    xref_reader: &mut Reader<'_>,
     start: u32,
     num_elements: u32,
-    f1_len: u8,
-    f2_len: u8,
-    f3_len: u8,
+    widths: [u8; 3],
     listed: &mut Listed<'_>,
     budget: &mut Budget,
 ) -> Option<()> {
-    let row_len = u64::from(f1_len) + u64::from(f2_len) + u64::from(f3_len);
+    let [kind_len, place_len, detail_len] = widths.map(usize::from);
+    let row_len = kind_len + place_len + detail_len;
+    // Before the budget: a count far beyond the rows is damage, not a table that is too large.
+    let rows = xref_reader.read_bytes(row_len.checked_mul(num_elements as usize)?)?;
+    let end = start.checked_add(num_elements)?;
+    budget.take(Budget::ROW.saturating_sub(row_len as u64) * u64::from(num_elements))?;
 
-    for i in 0..num_elements {
-        budget.take(Budget::ROW.saturating_sub(row_len))?;
+    let field = |bytes: &[u8]| bytes.iter().fold(0, |num, byte| num << 8 | u64::from(*byte));
+    for (obj_number, row) in (start..end).zip(rows.chunks_exact(row_len)) {
+        let (kind, row) = row.split_at(kind_len);
+        let (place, detail) = row.split_at(place_len);
+        let kind = if kind_len == 0 { 1 } else { field(kind) };
+        let (place, detail) = (field(place), field(detail));
 
-        let f_type = if f1_len == 0 {
-            1
-        } else {
-            // TODO: Support a first-field width other than 1.
-            xref_reader.read_bytes(1)?[0]
-        };
-
-        let obj_number = start.checked_add(i)?;
-
-        match f_type {
-            0 => {
-                xref_reader.skip_bytes(f2_len as usize + f3_len as usize)?;
-            }
-            1 => {
-                let offset = if f2_len > 0 {
-                    let data = xref_reader.read_bytes(f2_len as usize)?;
-                    xref_stream_num(data)?
-                } else {
-                    0
-                };
-
-                let gen_number = if f3_len > 0 {
-                    let data = xref_reader.read_bytes(f3_len as usize)?;
-                    xref_stream_num(data)?
-                } else {
-                    0
-                };
-
-                listed.add(
-                    ObjectIdentifier::new(obj_number, gen_number as i32),
-                    EntryType::Normal(offset as usize),
-                    budget,
-                )?;
-            }
-            2 => {
-                let obj_stream_number = {
-                    let data = xref_reader.read_bytes(f2_len as usize)?;
-                    xref_stream_num(data)?
-                };
-                let gen_number = 0;
-                let index = if f3_len > 0 {
-                    let data = xref_reader.read_bytes(f3_len as usize)?;
-                    xref_stream_num(data)?
-                } else {
-                    0
-                };
-
-                listed.add(
-                    ObjectIdentifier::new(obj_number, gen_number),
-                    EntryType::ObjStream(obj_stream_number, index),
-                    budget,
-                )?;
-            }
+        let (gen_number, entry) = match kind {
+            1 => (
+                i32::try_from(detail).ok()?,
+                EntryType::Normal(usize::try_from(place).ok()?),
+            ),
+            2 => (
+                0,
+                EntryType::ObjStream(u32::try_from(place).ok()?, u32::try_from(detail).ok()?),
+            ),
+            // Free, or of a type that the specification says to read as null.
             _ => {
-                return None;
+                listed.add_none(obj_number, budget);
+                continue;
             }
-        }
+        };
+        listed.add(ObjectIdentifier::new(obj_number, gen_number), entry, budget)?;
     }
 
     Some(())
@@ -2310,9 +2311,7 @@ mod tests {
             &mut Reader::new(&data),
             u32::MAX,
             2,
-            1,
-            1,
-            0,
+            [1, 1, 0],
             &mut Listed::new(&mut XrefMap::default()),
             &mut budget,
         );
@@ -2526,6 +2525,121 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_row_without_an_object_hides_older_ones() {
+        const TABLE: &str = "5 1\n0000000000 00001 f \n";
+        for (name, stream, table, expected) in [
+            ("a table", None, TABLE, None),
+            ("a stream", Some("00 0000 01"), "", None),
+            ("an unknown type", Some("03 0000 01"), "", None),
+            (
+                "a table that hides its stream",
+                Some("01 0000 00"),
+                TABLE,
+                Some(51),
+            ),
+            ("a table, and its stream", Some("00 0000 01"), TABLE, None),
+            (
+                "a table twice",
+                None,
+                "5 2\n0000000000 00001 f \n0000000000 00001 f \n",
+                None,
+            ),
+        ] {
+            let (mut pdf, mut entries) = start();
+            entries.push(put(&mut pdf, 5, 50));
+            let mut newest = put_table(&mut pdf, &entries, "");
+            let (_, at) = put(&mut pdf, 5, 51);
+            let mut more = format!("/Prev {newest}");
+            if let Some(row) = stream {
+                let row = row.replace("0000", &format!("{at:04x}"));
+                let dict = format!("/W [1 2 1] /Index [5 1] /Filter /ASCIIHexDecode {more}");
+                newest = pdf.len();
+                pdf.extend(section(&dict, format!("{row}>").as_bytes()));
+                more += &format!(" /XRefStm {newest}");
+            }
+            if !table.is_empty() {
+                newest = pdf.len();
+                let trailer = format!("trailer\n<< /Size 10 /Root 1 0 R {more} >>\n");
+                pdf.extend(format!("xref\n{table}{trailer}").bytes());
+            }
+            let xref = root_xref(end(pdf, newest), b"").unwrap();
+            assert_eq!(numbers(&xref, [4, 5]), [Some(40), expected], "{name}");
+            let id = ObjectIdentifier::new(5, 0);
+            assert!(!xref.may_have_lost(id) && !xref.is_rebuilt(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_stream_is_read_with_any_widths_and_index_that_are_sound() {
+        let sound = "[5 1]";
+        for (widths, index, is_read) in [
+            ([0, 2, 0], sound, true),
+            ([1, 3, 1], sound, true),
+            ([1, 5, 2], sound, true),
+            ([1, 6, 2], sound, true),
+            ([1, 7, 3], sound, true),
+            ([2, 4, 5], sound, true),
+            ([8, 8, 8], sound, true),
+            ([1, 9, 2], sound, false),
+            ([9, 4, 2], sound, false),
+            ([1, 4, 9], sound, false),
+            ([1, 0, 2], sound, false),
+            ([1, 4, 2], "[5 1 6 0]", true),
+            ([1, 4, 2], "[6 0 /x 5 1]", false),
+            ([1, 4, 2], "[5 1 6]", false),
+            ([1, 4, 2], "[5 1 -6 0]", false),
+            ([1, 4, 2], "[5 1 (6) 0]", false),
+            ([1, 4, 2], "[5 1 ) 6 0]", false),
+            ([1, 4, 2], "[5 4 0 R]", false),
+            ([1, 4, 2], "[5 4000000000]", false),
+            ([1, 4, 2], "5 0 R", false),
+            ([1, 4, 2], "(5 1)", false),
+        ] {
+            let (mut pdf, mut entries) = start();
+            entries.push(put(&mut pdf, 5, 50));
+            let oldest = put_table(&mut pdf, &entries, "");
+            let (_, at) = put(&mut pdf, 5, 51);
+            let newest = pdf.len();
+            let row = [1, at, 0].into_iter().zip(widths);
+            let row = row.flat_map(|(value, width)| {
+                (0..width).rev().map(move |byte| {
+                    if byte < 8 {
+                        (value >> (8 * byte)) as u8
+                    } else {
+                        0
+                    }
+                })
+            });
+            let widths = widths.map(|width: usize| width.to_string()).join(" ");
+            let dict = format!("/W [{widths}] /Index {index} /Prev {oldest}");
+            pdf.extend(section(&dict, &row.collect::<Vec<_>>()));
+            let read = root_xref(end(pdf, newest), b"");
+            if is_read {
+                assert_eq!(
+                    numbers(&read.unwrap(), [4, 5]),
+                    [Some(40), Some(51)],
+                    "{dict}"
+                );
+            } else {
+                assert!(matches!(read, Err(XRefError::Unknown)), "{dict}");
+            }
+        }
+    }
+
+    /// An xref stream with the number 9.
+    fn section(dict: &str, rows: &[u8]) -> Vec<u8> {
+        let len = rows.len();
+        let head = format!("9 0 obj\n<< /Type /XRef /Size 10 /Root 1 0 R {dict} /Length {len} >>");
+        [
+            head.as_bytes(),
+            b"\nstream\n",
+            rows,
+            b"\nendstream\nendobj\n",
+        ]
+        .concat()
     }
 
     #[test]
