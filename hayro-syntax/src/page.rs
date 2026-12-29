@@ -148,18 +148,14 @@ fn resolve_pages<'a>(
             continue;
         };
 
-        match dict.get::<Name<'_>>(TYPE).as_deref() {
-            Some(PAGES) => {
-                if let Some(child) = PageTreeFrame::new(&dict, frame.ctx.clone()) {
-                    stack.push(child);
-                }
-            }
-            // Lenient: treat a missing or unknown `Type` as a page (corpus 0083781).
-            _ => {
-                if let Some(page) = Page::new(&dict, &frame.ctx, reader_ctx, false) {
-                    entries.push(page);
-                }
-            }
+        // Lenient: `Kids` make a node, and without them a missing or unknown `Type` is a page
+        // (corpus 0083781).
+        if let Some(child) = PageTreeFrame::new(&dict, frame.ctx.clone()) {
+            stack.push(child);
+        } else if dict.get::<Name<'_>>(TYPE).as_deref() != Some(PAGES)
+            && let Some(page) = Page::new(&dict, &frame.ctx, reader_ctx, false)
+        {
+            entries.push(page);
         }
     }
 
