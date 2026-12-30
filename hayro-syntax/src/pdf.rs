@@ -206,10 +206,13 @@ mod tests {
             ("<< >>", 2),
             ("<< /Kids null >>", 2),
             ("<< /Kids 8 0 R >>", 2),
+            ("<< /Type /Page /Kids [10 0 R] >>", 2),
+            ("<< /Type /Page /Kids [10 0 R 4 0 R] >>", 3),
+            ("<< /Type /Page /Kids [11 0 R] >>", 2),
+            ("<< /Type /Page /Kids [<< /Type /Page >>] >>", 2),
         ] {
             let page = "<< /Type /Page >>";
-            let mut file = b"%PDF-1.7\n".to_vec();
-            for (index, object) in [
+            let pdf = file(&[
                 "<< /Type /Catalog /Pages 2 0 R >>",
                 "<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 3 >>",
                 kid,
@@ -220,16 +223,60 @@ mod tests {
                 "null",
                 "<< /Subtype /Widget >>",
                 "5 0 R",
-            ]
-            .iter()
-            .enumerate()
-            {
-                let object = std::format!("{} 0 obj\n{object}\nendobj\n", index + 1);
-                file.extend(object.bytes());
-            }
-            file.extend(b"trailer\n<< /Root 1 0 R >>\n");
-            let pdf = Pdf::new(file).unwrap();
+                "11 0 R",
+            ]);
             assert_eq!(pdf.pages().len(), pages, "{kid}");
+        }
+    }
+
+    fn file(objects: &[&str]) -> Pdf {
+        let mut file = b"%PDF-1.7\n".to_vec();
+        for (index, object) in objects.iter().enumerate() {
+            let object = std::format!("{} 0 obj\n{object}\nendobj\n", index + 1);
+            file.extend(object.bytes());
+        }
+        file.extend(b"trailer\n<< /Root 1 0 R >>\n");
+        Pdf::new(file).unwrap()
+    }
+
+    #[test]
+    fn a_page_tells_what_it_has_from_the_nodes_that_list_it() {
+        let node = "/MediaBox [0 0 104 99] /Rotate 90 /Resources << /A 1 >>";
+        let other = "<< /MediaBox [0 0 104 99] /Parent 6 0 R >>";
+        for (page, holder, agree) in [
+            ("<< /Parent 3 0 R >>", Some(3), true),
+            ("<< >>", Some(3), true),
+            ("<< /Parent 3 0 R /MediaBox 5 >>", Some(3), true),
+            ("<< /Parent 3 0 R /MediaBox [0 0 104 99] >>", Some(4), true),
+            ("<< /Parent 2 0 R >>", Some(3), false),
+            ("<< /Parent 2 0 R /MediaBox [0 0 104 99] >>", Some(4), true),
+            ("<< /Parent 5 0 R >>", Some(3), true),
+            ("<< /Parent 6 0 R >>", Some(3), true),
+            ("<< /Parent 7 0 R >>", Some(3), false),
+            ("<< /Parent 99 0 R >>", Some(3), true),
+        ] {
+            let pdf = file(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R << /MediaBox [0 0 9 9] >>] /MediaBox [0 0 50 99] >>",
+                &std::format!("<< /Kids [4 0 R] /Parent 2 0 R {node} >>"),
+                page,
+                other,
+                "<< /Parent 5 0 R >>",
+                "<< /CropBox [0 0 9 9] >>",
+            ]);
+            let [first, second] = &pdf.pages()[..] else {
+                panic!("{page}");
+            };
+            let held = first.holder_of("MediaBox").and_then(|dict| dict.obj_id());
+            assert_eq!(held.map(|id| id.obj_number), holder, "{page}");
+            assert_eq!(first.media_box().x1, 104.0, "{page}");
+            assert_eq!(first.parents_agree(), agree, "{page}");
+            assert!(first.holder_of("CropBox").is_none(), "{page}");
+            assert_eq!(first.id().map(|id| id.obj_number), Some(4), "{page}");
+            assert_eq!(second.id(), None, "{page}");
+            let nodes = pdf.pages().nodes().iter();
+            let nodes: Vec<_> = nodes.map(|node| node.id().unwrap().obj_number).collect();
+            assert_eq!(nodes, [2, 3], "{page}");
         }
     }
 
