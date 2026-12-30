@@ -7,6 +7,7 @@ use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt, Skippable};
 use alloc::vec::Vec;
 use core::fmt::{Debug, Display, Formatter};
+use core::iter;
 use core::marker::PhantomData;
 use smallvec::SmallVec;
 
@@ -28,6 +29,24 @@ impl<'a> Array<'a> {
     /// Returns an iterator over the objects of the array.
     pub fn raw_iter(&self) -> ArrayIter<'a> {
         ArrayIter::new(self.data, &self.ctx)
+    }
+
+    /// Returns the bytes of every item and what it reads as, which is `None` if it's damaged.
+    pub fn items(&self) -> impl Iterator<Item = (&'a [u8], Option<MaybeRef<Object<'a>>>)> + 'a {
+        let mut reader = Reader::new(self.data);
+        let ctx = self.ctx.clone();
+        iter::from_fn(move || {
+            reader.skip_white_spaces_and_comments();
+            let mut item = reader.clone();
+            let bytes = reader.skip::<MaybeRef<Object<'_>>>(ctx.in_content_stream())?;
+            // A stray token reads as null.
+            let read = item
+                .read_with_context::<MaybeRef<Object<'_>>>(&ctx)
+                .filter(|read| {
+                    bytes == b"null" || !matches!(read, MaybeRef::NotRef(Object::Null(_)))
+                });
+            Some((bytes, read))
+        })
     }
 
     /// Returns an iterator over the resolved objects of the array.
@@ -358,6 +377,30 @@ mod tests {
         Reader::new(data)
             .read_with_context::<Array<'_>>(&ReaderContext::new(XRef::dummy(), false))
             .map(|a| a.raw_iter().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn items_after_a_damaged_one() {
+        let data = b"[4 0 R --1 junk null [--1] % ]\n(a) 5 0 R ]";
+        let array = Reader::new(data)
+            .read_with_context::<Array<'_>>(&ReaderContext::new(XRef::dummy(), false))
+            .unwrap();
+        let items: Vec<_> = array
+            .items()
+            .map(|(bytes, read)| (core::str::from_utf8(bytes).unwrap(), read.is_some()))
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ("4 0 R", true),
+                ("--1", false),
+                ("junk", false),
+                ("null", true),
+                ("[--1]", true),
+                ("(a)", true),
+                ("5 0 R", true),
+            ]
+        );
     }
 
     #[test]

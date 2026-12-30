@@ -338,7 +338,7 @@ fn visibility() {
                 DecryptionError::InvalidEncryption => {}
                 DecryptionError::UnsupportedAlgorithm => {}
             },
-            LoadPdfError::Invalid => {}
+            LoadPdfError::TooLarge | LoadPdfError::Invalid => {}
         }
     }
 }

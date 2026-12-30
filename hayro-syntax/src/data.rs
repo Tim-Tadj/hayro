@@ -1,6 +1,6 @@
-use crate::object::ObjectIdentifier;
 use crate::object::Stream;
-use crate::reader::ReaderContext;
+use crate::object::indirect::IndirectObject;
+use crate::reader::{Reader, ReaderContext, ReaderExt};
 use crate::sync::FxHashMap;
 use crate::sync::{Arc, Mutex, MutexExt};
 use crate::util::SegmentList;
@@ -56,7 +56,15 @@ pub(crate) struct Data {
     data: PdfData,
     // 32 segments are more than enough as we can't have more objects than this.
     object_streams: SegmentList<ObjectStream, 32>,
-    map: Mutex<FxHashMap<ObjectIdentifier, usize>>,
+    map: Mutex<FxHashMap<ObjectStreamKey, usize>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ObjectStreamKey {
+    /// The number of the stream in the table of the file.
+    Number(u32),
+    /// The offset of the stream, once the table was repaired.
+    Offset(usize),
 }
 
 impl Debug for Data {
@@ -78,28 +86,40 @@ impl Data {
         &self.data
     }
 
-    pub(crate) fn object_stream(
+    pub(crate) fn object_stream<'a>(
         &self,
-        id: ObjectIdentifier,
-        ctx: &ReaderContext<'_>,
+        key: ObjectStreamKey,
+        read: impl FnOnce() -> Option<Stream<'a>>,
     ) -> Option<&ObjectStream> {
-        if let Some(&idx) = self.map.get().get(&id) {
+        if let Some(&idx) = self.map.get().get(&key) {
             return self.object_streams.get(idx);
         }
 
         // Decoding may resolve other objects, so do it without holding the cache lock.
-        let stream = ctx.xref().get_with::<Stream<'_>>(id, ctx)?;
-        let object_stream = ObjectStream::new(&stream)?;
+        let object_stream = ObjectStream::new(&read()?)?;
 
         let mut locked = self.map.get();
-        if let Some(&idx) = locked.get(&id) {
+        if let Some(&idx) = locked.get(&key) {
             return self.object_streams.get(idx);
         }
 
         let idx = locked.len();
         let object_stream = self.object_streams.get_or_init(idx, || object_stream);
-        locked.insert(id, idx);
+        locked.insert(key, idx);
 
         Some(object_stream)
+    }
+
+    /// The object stream that a repair found at `offset`.
+    pub(crate) fn stream_copy(
+        &self,
+        offset: usize,
+        ctx: &ReaderContext<'_>,
+    ) -> Option<&ObjectStream> {
+        self.object_stream(ObjectStreamKey::Offset(offset), || {
+            let mut r = Reader::new(self.data.as_ref().get(offset..)?);
+            let stream = r.read_with_context::<IndirectObject<Stream<'_>>>(ctx)?;
+            Some(stream.get())
+        })
     }
 }

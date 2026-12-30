@@ -158,6 +158,15 @@ impl<'a> Stream<'a> {
 
     /// Return the decoded data of a stream that doesn't use an image filter.
     pub fn decoded_data(&self) -> Result<Cow<'a, [u8]>, DecodeFailure> {
+        let mut allowance = usize::MAX;
+        self.decoded_data_within(&mut allowance)
+    }
+
+    /// Takes what every filter puts out from `allowance`, and fails if that is not enough.
+    pub(crate) fn decoded_data_within(
+        &self,
+        allowance: &mut usize,
+    ) -> Result<Cow<'a, [u8]>, DecodeFailure> {
         if self.filters().iter().any(|filter| {
             matches!(
                 filter,
@@ -170,13 +179,23 @@ impl<'a> Stream<'a> {
             return Err(DecodeFailure::ImageDecode);
         }
 
-        self.decoded()
+        self.decoded_within(&ImageDecodeParams::default(), allowance)
+            .map(|r| r.data)
     }
 
     /// Return the decoded data of the stream, with image metadata if available.
     pub fn decoded_image(
         &self,
         image_params: &ImageDecodeParams,
+    ) -> Result<FilterResult<'a>, DecodeFailure> {
+        let mut allowance = usize::MAX;
+        self.decoded_within(image_params, &mut allowance)
+    }
+
+    fn decoded_within(
+        &self,
+        image_params: &ImageDecodeParams,
+        allowance: &mut usize,
     ) -> Result<FilterResult<'a>, DecodeFailure> {
         if matches!(
             self.dict.get::<Object<'_>>(F),
@@ -204,7 +223,11 @@ impl<'a> Stream<'a> {
                 current.as_ref().map(|c| c.data.as_ref()).unwrap_or(&data),
                 params,
                 image_params,
+                *allowance,
             )?;
+            *allowance = allowance
+                .checked_sub(new.data.len())
+                .ok_or(DecodeFailure::TooLong)?;
             current = Some(new);
         }
 
@@ -268,6 +291,8 @@ pub enum DecodeFailure {
     ImageDecode,
     /// A data stream failed to decode.
     StreamDecode,
+    /// The decoded data is larger than allowed.
+    TooLong,
     /// A failure occurred while decrypting a file.
     Decryption,
     /// An unknown failure occurred.

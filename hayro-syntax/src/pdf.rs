@@ -22,6 +22,8 @@ pub struct Pdf {
 pub enum LoadPdfError {
     /// An error occurred while processing an encrypted document.
     Decryption(DecryptionError),
+    /// The cross-reference tables of the PDF take too much work to read.
+    TooLarge,
     /// The PDF was invalid or could not be parsed due to some other unknown reason.
     Invalid,
 }
@@ -30,6 +32,7 @@ impl core::fmt::Display for LoadPdfError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Decryption(_) => write!(f, "failed to decrypt PDF"),
+            Self::TooLarge => write!(f, "the cross-reference tables are too large"),
             Self::Invalid => write!(f, "invalid PDF"),
         }
     }
@@ -39,7 +42,7 @@ impl core::error::Error for LoadPdfError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Decryption(e) => Some(e),
-            Self::Invalid => None,
+            Self::TooLarge | Self::Invalid => None,
         }
     }
 }
@@ -65,6 +68,7 @@ impl Pdf {
                 XRefError::Unknown => {
                     fallback(data.clone(), password).ok_or(LoadPdfError::Invalid)?
                 }
+                XRefError::TooLarge => return Err(LoadPdfError::TooLarge),
                 XRefError::Encryption(e) => return Err(LoadPdfError::Decryption(e)),
             },
         };
@@ -174,6 +178,109 @@ impl PdfVersion {
 mod tests {
     use crate::object::{ObjectIdentifier, Stream};
     use crate::pdf::{Pdf, PdfVersion};
+
+    #[test]
+    fn a_kid_with_kids_is_a_node_and_any_other_is_a_page() {
+        for (kid, pages) in [
+            ("<< /Type /Pages /Kids [4 0 R 5 0 R] >>", 3),
+            ("<< /Kids [4 0 R 5 0 R] >>", 3),
+            ("<< /Type /Page /Kids [4 0 R 5 0 R] >>", 3),
+            ("<< /Type /Odd /Kids 6 0 R >>", 3),
+            ("<< /Kids [] >>", 1),
+            ("<< /Type /Page /Kids [] >>", 2),
+            ("<< /Contents 8 0 R /Kids [] >>", 2),
+            ("<< /Contents 8 0 R /Kids [4 0 R 5 0 R] >>", 3),
+            ("<< /Type /Page /Kids [9 0 R] >>", 2),
+            ("<< /Type /Page /Kids [9 0 R 4 0 R] >>", 3),
+            ("<< /Type /Page /Kids [99 0 R] >>", 2),
+            ("4 0 R", 2),
+            ("10 0 R", 2),
+            ("3 0 R", 1),
+            ("7 0 R", 1),
+            ("99 0 R", 1),
+            ("<< /Type /Page /Contents 8 0 R /Kids [] >>", 2),
+            ("<< /Type /Page /Contents 8 0 R /Kids [4 0 R 5 0 R] >>", 3),
+            ("<< /Kids [3 0 R 7 0 R] >>", 1),
+            ("<< /Type /Pages >>", 1),
+            ("<< /Type /Page >>", 2),
+            ("<< >>", 2),
+            ("<< /Kids null >>", 2),
+            ("<< /Kids 8 0 R >>", 2),
+            ("<< /Type /Page /Kids [10 0 R] >>", 2),
+            ("<< /Type /Page /Kids [10 0 R 4 0 R] >>", 3),
+            ("<< /Type /Page /Kids [11 0 R] >>", 2),
+            ("<< /Type /Page /Kids [<< /Type /Page >>] >>", 2),
+        ] {
+            let page = "<< /Type /Page >>";
+            let pdf = file(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 3 >>",
+                kid,
+                page,
+                page,
+                "[4 0 R 5 0 R]",
+                page,
+                "null",
+                "<< /Subtype /Widget >>",
+                "5 0 R",
+                "11 0 R",
+            ]);
+            assert_eq!(pdf.pages().len(), pages, "{kid}");
+        }
+    }
+
+    fn file(objects: &[&str]) -> Pdf {
+        let mut file = b"%PDF-1.7\n".to_vec();
+        for (index, object) in objects.iter().enumerate() {
+            let object = std::format!("{} 0 obj\n{object}\nendobj\n", index + 1);
+            file.extend(object.bytes());
+        }
+        file.extend(b"trailer\n<< /Root 1 0 R >>\n");
+        Pdf::new(file).unwrap()
+    }
+
+    #[test]
+    fn a_page_tells_what_it_has_from_the_nodes_that_list_it() {
+        let node = "/MediaBox [0 0 104 99] /Rotate 90 /Resources << /A 1 >>";
+        let other = "<< /MediaBox [0 0 104 99] /Parent 6 0 R >>";
+        for (page, holder, agree) in [
+            ("<< /Parent 3 0 R >>", Some(3), true),
+            ("<< >>", Some(3), true),
+            ("<< /Parent 3 0 R /MediaBox 5 >>", Some(3), true),
+            ("<< /Parent 3 0 R /MediaBox [0 0 104 99] >>", Some(4), true),
+            ("<< /Parent 2 0 R >>", Some(3), false),
+            ("<< /Parent 2 0 R /MediaBox [0 0 104 99] >>", Some(4), true),
+            ("<< /Parent 5 0 R >>", Some(3), true),
+            ("<< /Parent 6 0 R >>", Some(3), true),
+            ("<< /Parent 7 0 R >>", Some(3), false),
+            ("<< /Parent 99 0 R >>", Some(3), true),
+            ("<< /Parent null >>", Some(3), true),
+            ("<< /Parent << /MediaBox [0 0 50 99] >> >>", Some(3), false),
+        ] {
+            let pdf = file(&[
+                "<< /Type /Catalog /Pages 2 0 R >>",
+                "<< /Type /Pages /Kids [3 0 R << /MediaBox [0 0 9 9] >>] /MediaBox [0 0 50 99] >>",
+                &std::format!("<< /Kids [4 0 R] /Parent 2 0 R {node} >>"),
+                page,
+                other,
+                "<< /Parent 5 0 R >>",
+                "<< /CropBox [0 0 9 9] >>",
+            ]);
+            let [first, second] = &pdf.pages()[..] else {
+                panic!("{page}");
+            };
+            let held = first.holder_of("MediaBox").and_then(|dict| dict.obj_id());
+            assert_eq!(held.map(|id| id.obj_number), holder, "{page}");
+            assert_eq!(first.media_box().x1, 104.0, "{page}");
+            assert_eq!(first.parents_agree(), agree, "{page}");
+            assert!(first.holder_of("CropBox").is_none(), "{page}");
+            assert_eq!(first.id().map(|id| id.obj_number), Some(4), "{page}");
+            assert_eq!(second.id(), None, "{page}");
+            let nodes = pdf.pages().nodes().iter();
+            let nodes: Vec<_> = nodes.map(|node| node.id().unwrap().obj_number).collect();
+            assert_eq!(nodes, [2, 3], "{page}");
+        }
+    }
 
     /// The bytes of a file whose reads start to panic once `fuse` runs out, as a mapped file
     /// on a drive that went away would.
