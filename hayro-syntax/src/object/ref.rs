@@ -1,3 +1,4 @@
+use crate::object::Object;
 use crate::object::ObjectIdentifier;
 use crate::object::ObjectLike;
 use crate::reader::Reader;
@@ -62,6 +63,17 @@ impl Readable<'_> for ObjRef {
         r.forward_tag(b"R")?;
 
         Some(Self::new(obj_ref, gen_num))
+    }
+}
+
+/// Lets an object that is only a reference be read as one.
+impl ObjectLike<'_> for ObjRef {}
+
+impl TryFrom<Object<'_>> for ObjRef {
+    type Error = ();
+
+    fn try_from(_: Object<'_>) -> Result<Self, Self::Error> {
+        Err(())
     }
 }
 

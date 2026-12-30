@@ -8,7 +8,7 @@ use crate::object::Rect;
 use crate::object::Stream;
 use crate::object::array::ArrayIter;
 use crate::object::dict::keys::*;
-use crate::object::{MaybeRef, Object};
+use crate::object::{MaybeRef, ObjRef, Object, ObjectIdentifier};
 use crate::reader::ReaderContext;
 use crate::sync::{FxHashSet, OnceLock};
 use crate::transform::Transform;
@@ -132,15 +132,7 @@ fn resolve_pages<'a>(
         };
 
         let dict = match kid {
-            MaybeRef::Ref(id) => {
-                if !visited.insert(id.into()) {
-                    continue;
-                }
-
-                reader_ctx
-                    .xref()
-                    .get_with::<Dict<'a>>(id.into(), reader_ctx)
-            }
+            MaybeRef::Ref(id) => dict_behind(id.into(), &mut visited, reader_ctx),
             MaybeRef::NotRef(object) => object.into_dict(),
         };
 
@@ -148,15 +140,12 @@ fn resolve_pages<'a>(
             continue;
         };
 
-        // Lenient: `Kids` make a node, but for empty ones of a page with content, and without them
-        // a missing or unknown `Type` is a page (corpus 0083781).
-        let kind = dict.get::<Name<'_>>(TYPE);
-        let is_page = kind.as_deref() == Some(PAGE)
-            && dict.contains_key(CONTENTS)
-            && (dict.get::<Array<'a>>(KIDS)).is_none_or(|kids| kids.raw_iter().next().is_none());
-        if !is_page && let Some(child) = PageTreeFrame::new(&dict, frame.ctx.clone()) {
+        // Lenient: without `Kids`, a missing or unknown `Type` is a page (corpus 0083781).
+        if is_node(&dict)
+            && let Some(child) = PageTreeFrame::new(&dict, frame.ctx.clone())
+        {
             stack.push(child);
-        } else if kind.as_deref() != Some(PAGES)
+        } else if type_of(&dict).as_deref() != Some(PAGES)
             && let Some(page) = Page::new(&dict, &frame.ctx, reader_ctx, false)
         {
             entries.push(page);
@@ -164,6 +153,43 @@ fn resolve_pages<'a>(
     }
 
     Some(())
+}
+
+/// The dictionary at `id`, also where that object is only a reference to it.
+fn dict_behind<'a>(
+    mut id: ObjectIdentifier,
+    visited: &mut FxHashSet<ObjectIdentifier>,
+    ctx: &ReaderContext<'a>,
+) -> Option<Dict<'a>> {
+    while visited.insert(id) {
+        if let Some(dict) = ctx.xref().get_with::<Dict<'a>>(id, ctx) {
+            return Some(dict);
+        }
+
+        id = ctx.xref().get_with::<ObjRef>(id, ctx)?.into();
+    }
+
+    None
+}
+
+/// Whether the `Kids` of `dict` are those of a page tree node, whatever its `Type` says.
+fn is_node(dict: &Dict<'_>) -> bool {
+    let Some(kids) = dict.get::<Array<'_>>(KIDS) else {
+        return false;
+    };
+
+    match type_of(dict).as_deref() {
+        Some(PAGES) => true,
+        // The kids of a page that is a form field as well are fields.
+        Some(PAGE) => kids
+            .filter_iter::<Dict<'_>>()
+            .any(|kid| matches!(type_of(&kid).as_deref(), Some(PAGE | PAGES))),
+        _ => !dict.contains_key(CONTENTS) || kids.raw_iter().next().is_some(),
+    }
+}
+
+fn type_of<'a>(dict: &Dict<'a>) -> Option<Name<'a>> {
+    dict.get::<Name<'_>>(TYPE)
 }
 
 /// The rotation of the page.
