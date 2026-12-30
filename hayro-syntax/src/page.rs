@@ -66,8 +66,10 @@ impl<'a> PagesContext<'a> {
     }
 
     fn is_parent_of(&self, kid: &Dict<'a>) -> bool {
-        let parent = kid.get_ref(PARENT).map(ObjectIdentifier::from);
-        parent.is_none() || parent == self.id
+        match kid.get_ref(PARENT) {
+            Some(parent) => self.id == Some(parent.into()),
+            None => !kid.contains_key(PARENT),
+        }
     }
 
     fn holder_of(&self, key: &[u8]) -> Option<&Dict<'a>> {

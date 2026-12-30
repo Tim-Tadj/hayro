@@ -254,6 +254,8 @@ mod tests {
             ("<< /Parent 6 0 R >>", Some(3), true),
             ("<< /Parent 7 0 R >>", Some(3), false),
             ("<< /Parent 99 0 R >>", Some(3), true),
+            ("<< /Parent null >>", Some(3), true),
+            ("<< /Parent << /MediaBox [0 0 50 99] >> >>", Some(3), false),
         ] {
             let pdf = file(&[
                 "<< /Type /Catalog /Pages 2 0 R >>",
