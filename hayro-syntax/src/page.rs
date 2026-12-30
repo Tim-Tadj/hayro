@@ -22,10 +22,11 @@ use core::ops::Deref;
 /// A value and the page tree node that has it.
 type Held<'a, T> = Option<(T, Dict<'a>)>;
 
-fn held<'a, T: ObjectLike<'a>>(node: &Dict<'a>, key: &[u8], above: &Held<'a, T>) -> Held<'a, T>
-where
-    T: Clone,
-{
+fn held<'a, T: ObjectLike<'a> + Clone>(
+    node: &Dict<'a>,
+    key: &[u8],
+    above: &Held<'a, T>,
+) -> Held<'a, T> {
     let own = node.get::<T>(key).map(|value| (value, node.clone()));
     own.or_else(|| above.clone())
 }
