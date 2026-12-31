@@ -477,7 +477,13 @@ impl XRef {
             let map = repr.map.get();
             let data = repr.data.get().as_ref();
             // Numbers that such a section doesn't list are looked up in the whole file.
-            if map.repaired || map.sections.iter().any(|section| section.misleads(data)) {
+            let rows = &map.xref_map;
+            if map.repaired
+                || map
+                    .sections
+                    .iter()
+                    .any(|section| section.misleads(data, rows))
+            {
                 return false;
             }
             map.xref_map.keys().copied().collect()
@@ -1247,13 +1253,21 @@ impl Section {
         self.seen += 1;
     }
 
-    /// Whether most rows don't lead to an object of their number, as in a table that is shifted.
-    fn misleads(&self, data: &[u8]) -> bool {
+    /// Whether more rows lead to a copy of another object that its own row misses than to their own
+    /// object, as in a table that is shifted. Other wrong rows say nothing about the numbers.
+    fn misleads(&self, data: &[u8], rows: &XrefMap) -> bool {
         *self.misleads.get_or_init(|| {
-            let wrong = self.kept.iter().filter(|(id, offset)| {
-                header_at(data, *offset).is_none_or(|header| header.obj_number != id.obj_number)
-            });
-            wrong.count() * 2 > self.kept.len()
+            let (mut right, mut shifted) = (0, 0);
+            for (id, offset) in &self.kept {
+                match header_at(data, *offset) {
+                    Some(header) if header.obj_number == id.obj_number => right += 1,
+                    Some(header) if rows.get(&header) != Some(&EntryType::Normal(*offset)) => {
+                        shifted += 1;
+                    }
+                    _ => {}
+                }
+            }
+            shifted > right
         })
     }
 }
@@ -2933,24 +2947,25 @@ mod tests {
     }
 
     #[test]
-    fn a_section_misleads_if_most_of_its_rows_do_not_lead_to_their_object() {
-        // Where the rows of object 10 and up lead: right, to another number, to no header or past
-        // the end.
+    fn a_section_misleads_if_more_of_its_rows_are_shifted_than_right() {
+        // Where the rows of object 10 and up lead: right, to an object that has no row there, to one
+        // that has, to no header or past the end.
         for (name, right, wrong, misleads) in [
-            ("no rows", 0, [0; 3], false),
-            ("half of them", 3, [1; 3], false),
-            ("more than half", 2, [1; 3], true),
-            ("other numbers", 1, [2, 0, 0], true),
-            ("no headers", 1, [0, 2, 0], true),
-            ("past the end", 1, [0, 0, 2], true),
-            ("one of many", 5_000, [1, 0, 0], false),
-            ("few right ones", 100, [0, 0, 5_000], true),
+            ("no rows", 0, [0; 4], false),
+            ("as many", 3, [3, 0, 0, 0], false),
+            ("more", 3, [4, 0, 0, 0], true),
+            ("more, among others", 3, [4, 9, 9, 9], true),
+            ("one of many", 5_000, [1, 0, 0, 0], false),
+            ("few right ones", 100, [5_000, 0, 0, 0], true),
+            ("at objects with rows", 1, [0, 100, 0, 0], false),
+            ("no headers", 1, [0, 0, 100, 0], false),
+            ("past the end", 1, [0, 0, 0, 100], false),
         ] {
             for (kind, put_section) in KINDS {
                 let (mut pdf, entries) = start();
                 let oldest = put_table(&mut pdf, &entries, "");
-                let four = entries[2].1;
-                let places = [four, 0, pdf.len() + (1 << 20)];
+                let (_, unlisted) = put(&mut pdf, 8, 80);
+                let places = [unlisted, entries[2].1, 0, pdf.len() + (1 << 20)];
                 let mut rows: Vec<_> = (10..10 + right)
                     .map(|number| put(&mut pdf, number, 1))
                     .collect();
@@ -2975,7 +2990,7 @@ mod tests {
         let data = repr.data.get().as_ref();
         map.sections
             .iter()
-            .map(|section| section.misleads(data))
+            .map(|section| section.misleads(data, &map.xref_map))
             .collect()
     }
 
