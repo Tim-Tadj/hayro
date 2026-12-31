@@ -44,12 +44,13 @@ pub(crate) enum XRefError {
 pub(crate) fn root_xref(data: PdfData, password: &[u8]) -> Result<XRef, XRefError> {
     let mut xref_map = FxHashMap::default();
     let xref_pos = find_last_xref_pos(data.as_ref()).ok_or(XRefError::Unknown)?;
-    let trailer = populate_xref_impl(data.as_ref(), xref_pos, &mut xref_map)?;
+    let (trailer, sections) = populate_xref_impl(data.as_ref(), xref_pos, &mut xref_map)?;
 
     XRef::new(
         data.clone(),
         MapRepr {
             xref_map,
+            sections,
             ..MapRepr::default()
         },
         XRefInput::TrailerDictData(trailer),
@@ -927,6 +928,8 @@ type XrefMap = FxHashMap<ObjectIdentifier, EntryType>;
 #[derive(Debug, Default, Clone)]
 struct MapRepr {
     xref_map: XrefMap,
+    /// The sections that the rows are from, the newest first.
+    sections: Vec<Section>,
     repaired: bool,
     /// Objects that a repair found listed, but not in a form that can be read, and where.
     lost: BTreeMap<ObjectIdentifier, EntryType>,
@@ -1097,6 +1100,53 @@ impl Budget {
     }
 }
 
+/// Some of the rows of a section that lead to an object of their own, spread evenly.
+#[derive(Debug, Default, Clone)]
+struct Section {
+    kept: Vec<(ObjectIdentifier, usize)>,
+    seen: usize,
+    /// How often every second kept row was dropped.
+    halved: u32,
+    misleads: OnceLock<bool>,
+}
+
+impl Section {
+    const KEPT: usize = 64;
+
+    fn note(&mut self, id: ObjectIdentifier, offset: usize) {
+        if self.seen.is_multiple_of(1 << self.halved) {
+            self.kept.push((id, offset));
+            if self.kept.len() > Self::KEPT {
+                let mut index = 0;
+                self.kept.retain(|_| {
+                    index += 1;
+                    index % 2 == 1
+                });
+                self.halved += 1;
+            }
+        }
+        self.seen += 1;
+    }
+
+    /// Whether most rows don't lead to an object of their number, as in a table that is shifted.
+    fn misleads(&self, data: &[u8]) -> bool {
+        *self.misleads.get_or_init(|| {
+            let wrong = self.kept.iter().filter(|(id, offset)| {
+                header_at(data, *offset).is_none_or(|header| header.obj_number != id.obj_number)
+            });
+            wrong.count() * 2 > self.kept.len()
+        })
+    }
+}
+
+/// The identifier of the object that starts at `offset`.
+fn header_at(data: &[u8], offset: usize) -> Option<ObjectIdentifier> {
+    // Many rows can lead into one long number.
+    const MAX_LEN: usize = 64;
+    let data = data.get(offset..)?;
+    Reader::new(&data[..data.len().min(MAX_LEN)]).read_without_context::<ObjectIdentifier>()
+}
+
 /// The objects that the tables list, for tables read from the newest to the oldest.
 struct Listed<'a> {
     map: &'a mut XrefMap,
@@ -1104,6 +1154,7 @@ struct Listed<'a> {
     numbers: Vec<u64>,
     /// The numbers that rows without an object took, if they are noted.
     freed: Option<Vec<u32>>,
+    sections: Vec<Section>,
 }
 
 impl<'a> Listed<'a> {
@@ -1112,6 +1163,7 @@ impl<'a> Listed<'a> {
             map,
             numbers: vec![],
             freed: None,
+            sections: vec![],
         }
     }
 
@@ -1159,13 +1211,16 @@ impl<'a> Listed<'a> {
     }
 
     fn add_section(&mut self, data: &[u8], start: usize, budget: &mut Budget) -> Option<()> {
+        self.sections.push(Section::default());
         let mut reader = Reader::new(data);
         reader.jump(start);
         if is_xref_stream(&reader) {
-            populate_from_xref_stream(&mut reader, self, budget)
+            populate_from_xref_stream(&mut reader, self, budget)?;
         } else {
-            populate_from_xref_table(&mut reader, self, budget)
+            populate_from_xref_table(&mut reader, self, budget)?;
         }
+        self.sections.last_mut()?.kept.shrink_to_fit();
+        Some(())
     }
 
     /// Lists an object, unless its number already has a row, whatever the generation.
@@ -1175,6 +1230,11 @@ impl<'a> Listed<'a> {
             return None;
         }
 
+        if let EntryType::Normal(offset) = entry
+            && let Some(section) = self.sections.last_mut()
+        {
+            section.note(id, offset);
+        }
         if self.take(id.obj_number) {
             self.map.insert(id, entry);
         }
@@ -1189,10 +1249,10 @@ fn populate_xref_impl<'a>(
     data: &'a [u8],
     pos: usize,
     xref_map: &mut XrefMap,
-) -> Result<&'a [u8], XRefError> {
+) -> Result<(&'a [u8], Vec<Section>), XRefError> {
     let mut budget = Budget::new(data.len());
-    let trailer = populate_xref_chain(data, pos, xref_map, &mut budget);
-    trailer.ok_or(match budget.work {
+    let read = populate_xref_chain(data, pos, xref_map, &mut budget);
+    read.ok_or(match budget.work {
         Some(_) => XRefError::Unknown,
         None => XRefError::TooLarge,
     })
@@ -1203,7 +1263,7 @@ fn populate_xref_chain<'a>(
     pos: usize,
     xref_map: &mut XrefMap,
     budget: &mut Budget,
-) -> Option<&'a [u8]> {
+) -> Option<(&'a [u8], Vec<Section>)> {
     let mut newest = None;
     let mut chain = BTreeSet::new();
     let mut found = BTreeSet::new();
@@ -1241,7 +1301,7 @@ fn populate_xref_chain<'a>(
         }
     }
 
-    newest
+    Some((newest?, listed.sections))
 }
 
 /// The position could be before the object number of an xref stream.
@@ -1401,7 +1461,11 @@ fn xref_stream_subsection(
     let end = start.checked_add(num_elements)?;
     budget.take(Budget::ROW.saturating_sub(row_len as u64) * u64::from(num_elements))?;
 
-    let field = |bytes: &[u8]| bytes.iter().fold(0, |num, byte| num << 8 | u64::from(*byte));
+    let field = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .fold(0, |num, byte| num << 8 | u64::from(*byte))
+    };
     for (obj_number, row) in (start..end).zip(rows.chunks_exact(row_len)) {
         let (kind, row) = row.split_at(kind_len);
         let (place, detail) = row.split_at(place_len);
@@ -2747,6 +2811,84 @@ mod tests {
         assert_eq!(xref.len(), objects);
         assert_eq!(numbers(&xref, [4]), [Some(40)]);
         assert!(!xref.is_rebuilt());
+    }
+
+    #[test]
+    fn a_section_misleads_if_most_of_its_rows_do_not_lead_to_their_object() {
+        // Where the rows of object 10 and up lead: right, to another number, to no header or past
+        // the end.
+        for (name, right, wrong, misleads) in [
+            ("no rows", 0, [0; 3], false),
+            ("half of them", 3, [1; 3], false),
+            ("more than half", 2, [1; 3], true),
+            ("other numbers", 1, [2, 0, 0], true),
+            ("no headers", 1, [0, 2, 0], true),
+            ("past the end", 1, [0, 0, 2], true),
+            ("one of many", 5_000, [1, 0, 0], false),
+            ("few right ones", 100, [0, 0, 5_000], true),
+        ] {
+            for (kind, put_section) in KINDS {
+                let (mut pdf, entries) = start();
+                let oldest = put_table(&mut pdf, &entries, "");
+                let four = entries[2].1;
+                let places = [four, 0, pdf.len() + (1 << 20)];
+                let mut rows: Vec<_> = (10..10 + right)
+                    .map(|number| put(&mut pdf, number, 1))
+                    .collect();
+                for (count, at) in wrong.into_iter().zip(places) {
+                    rows.extend((0..count).map(|_| (0, at)));
+                }
+                for (row, number) in rows.iter_mut().zip(10..) {
+                    row.0 = number;
+                }
+                let newest = put_section(&mut pdf, &rows, &format!("/Prev {oldest}"));
+                let xref = root_xref(end(pdf, newest), b"").unwrap();
+                assert_eq!(misleading(&xref), [misleads, false], "{name}, {kind}");
+            }
+        }
+    }
+
+    fn misleading(xref: &XRef) -> Vec<bool> {
+        let Inner::Some(repr) = &xref.0 else {
+            return vec![];
+        };
+        let map = repr.map.get();
+        let data = repr.data.get().as_ref();
+        map.sections
+            .iter()
+            .map(|section| section.misleads(data))
+            .collect()
+    }
+
+    #[test]
+    fn a_section_with_packed_rows_only_does_not_mislead() {
+        let (mut pdf, entries) = start();
+        let oldest = put_table(&mut pdf, &entries, "");
+        let newest = pdf.len();
+        let dict = format!("/W [1 1 1] /Index [5 2] /Prev {oldest}");
+        pdf.extend(section(&dict, &[2, 7, 0, 2, 7, 1]));
+        let xref = root_xref(end(pdf, newest), b"").unwrap();
+        assert_eq!(misleading(&xref), [false, false]);
+    }
+
+    #[test]
+    fn the_kept_rows_of_a_section_are_spread_over_it() {
+        for rows in [1, 64, 65, 66, 1_000, 22_000_000] {
+            let mut section = Section::default();
+            for row in 0..rows {
+                section.note(ObjectIdentifier::new(1, 0), row);
+            }
+            let kept: Vec<_> = section.kept.iter().map(|(_, row)| *row).collect();
+            assert!(kept.len() <= 64 && kept.len() >= rows.min(33), "{rows}");
+            let step = kept.get(1).copied().unwrap_or(1);
+            assert!(
+                kept.iter()
+                    .enumerate()
+                    .all(|(index, row)| *row == index * step),
+                "{rows}"
+            );
+            assert!(kept.last().unwrap() + step >= rows, "{rows}");
+        }
     }
 
     #[test]
