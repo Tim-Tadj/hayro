@@ -386,7 +386,7 @@ startxref
                 again.is_some_and(|dict| dict.contains_key("Marker")),
                 "fuse {fuse}"
             );
-            assert!(pdf.xref().is_rebuilt());
+            assert!(!pdf.xref().is_rebuilt());
         }
         assert!(panicked > 1, "no read failed inside the repair");
     }

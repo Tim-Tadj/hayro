@@ -1,6 +1,3 @@
-use crate::object::Stream;
-use crate::object::indirect::IndirectObject;
-use crate::reader::{Reader, ReaderContext, ReaderExt};
 use crate::sync::FxHashMap;
 use crate::sync::{Arc, Mutex, MutexExt};
 use crate::util::SegmentList;
@@ -55,15 +52,15 @@ impl From<Vec<u8>> for PdfData {
 pub(crate) struct Data {
     data: PdfData,
     // 32 segments are more than enough as we can't have more objects than this.
-    object_streams: SegmentList<ObjectStream, 32>,
+    object_streams: SegmentList<Option<ObjectStream>, 32>,
     map: Mutex<FxHashMap<ObjectStreamKey, usize>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ObjectStreamKey {
     /// The number of the stream in the table of the file.
     Number(u32),
-    /// The offset of the stream, once the table was repaired.
+    /// The offset of a copy of the stream.
     Offset(usize),
 }
 
@@ -86,40 +83,28 @@ impl Data {
         &self.data
     }
 
-    pub(crate) fn object_stream<'a>(
+    /// The object stream that `read` gives the first time, also if that is none.
+    pub(crate) fn object_stream(
         &self,
         key: ObjectStreamKey,
-        read: impl FnOnce() -> Option<Stream<'a>>,
+        read: impl FnOnce() -> Option<ObjectStream>,
     ) -> Option<&ObjectStream> {
         if let Some(&idx) = self.map.get().get(&key) {
-            return self.object_streams.get(idx);
+            return self.object_streams.get(idx)?.as_ref();
         }
 
         // Decoding may resolve other objects, so do it without holding the cache lock.
-        let object_stream = ObjectStream::new(&read()?)?;
+        let object_stream = read();
 
         let mut locked = self.map.get();
         if let Some(&idx) = locked.get(&key) {
-            return self.object_streams.get(idx);
+            return self.object_streams.get(idx)?.as_ref();
         }
 
         let idx = locked.len();
         let object_stream = self.object_streams.get_or_init(idx, || object_stream);
         locked.insert(key, idx);
 
-        Some(object_stream)
-    }
-
-    /// The object stream that a repair found at `offset`.
-    pub(crate) fn stream_copy(
-        &self,
-        offset: usize,
-        ctx: &ReaderContext<'_>,
-    ) -> Option<&ObjectStream> {
-        self.object_stream(ObjectStreamKey::Offset(offset), || {
-            let mut r = Reader::new(self.data.as_ref().get(offset..)?);
-            let stream = r.read_with_context::<IndirectObject<Stream<'_>>>(ctx)?;
-            Some(stream.get())
-        })
+        object_stream.as_ref()
     }
 }
