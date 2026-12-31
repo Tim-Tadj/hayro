@@ -430,6 +430,103 @@ impl XRef {
         }
     }
 
+    /// What the file has of the object, and the object if it can be read.
+    pub fn look_up(&self, id: ObjectIdentifier) -> (Found, Option<Object<'_>>) {
+        let Inner::Some(repr) = &self.0 else {
+            return (Found::Nothing, None);
+        };
+        let (entry, lost, by_scan, may_be_unread) = {
+            let map = repr.map.get();
+            (
+                map.xref_map.get(&id).copied(),
+                map.lost.get(&id).copied(),
+                map.repaired,
+                // Object streams hold objects of generation 0 only.
+                id.gen_number == 0 && map.has_unread_streams,
+            )
+        };
+
+        let ctx = ReaderContext::new(self, false);
+        let object = entry.and_then(|entry| self.read_at(id, entry, &ctx));
+        let place = |entry| repr.map.get().place(entry, repr.data.get().as_ref());
+        let found = match (entry.map(place), lost.map(place)) {
+            (Some(place), lost) if object.is_some() && by_scan => Found::Scanned {
+                place,
+                newer_unread: lost.is_some(),
+            },
+            (Some(place), _) if object.is_some() => Found::Row(place),
+            (Some(place), _) | (None, Some(place)) => Found::Lost(Some(place)),
+            (None, None) if may_be_unread => Found::Lost(None),
+            (None, None) => Found::Nothing,
+        };
+        (found, object)
+    }
+
+    /// What the file has of the object.
+    pub fn find(&self, id: ObjectIdentifier) -> Found {
+        self.look_up(id).0
+    }
+
+    /// Whether the file was opened by its table and every row leads to its object or to nothing.
+    /// Reads every object.
+    pub fn is_sound(&self) -> bool {
+        let Inner::Some(repr) = &self.0 else {
+            return false;
+        };
+        let ids: Vec<_> = {
+            let map = repr.map.get();
+            let data = repr.data.get().as_ref();
+            // Numbers that such a section doesn't list are looked up in the whole file.
+            if map.repaired || map.sections.iter().any(|section| section.misleads(data)) {
+                return false;
+            }
+            map.xref_map.keys().copied().collect()
+        };
+        ids.into_iter()
+            .all(|id| matches!(self.find(id), Found::Row(_) | Found::Nothing))
+    }
+
+    fn read_at<'a>(
+        &'a self,
+        id: ObjectIdentifier,
+        entry: EntryType,
+        ctx: &ReaderContext<'a>,
+    ) -> Option<Object<'a>> {
+        let Inner::Some(repr) = &self.0 else {
+            return None;
+        };
+        let mut ctx = ctx.clone();
+        ctx.set_obj_number(id);
+        ctx.set_in_content_stream(false);
+        ctx.set_in_object_stream(false);
+
+        let (stream, index) = match entry {
+            EntryType::Normal(offset) => {
+                let mut r = Reader::new(repr.data.get().as_ref());
+                r.jump(offset);
+                let object = r.read_with_context::<IndirectObject<Object<'_>>>(&ctx)?;
+                return (object.id() == &id).then(|| object.get());
+            }
+            _ if ctx.parent_chain_contains(&id) => return None,
+            EntryType::ObjStream(number, index) => {
+                let stream_id = ObjectIdentifier::new(number, 0);
+                let at = repr.map.get().xref_map.get(&stream_id).copied()?;
+                if stream_id == id || !matches!(at, EntryType::Normal(_)) {
+                    return None;
+                }
+                ctx.parent_chain_push(id);
+                let read = || self.read_at(stream_id, at, &ctx)?.into_stream();
+                let key = ObjectStreamKey::Number(number);
+                (repr.data.object_stream(key, read)?, index)
+            }
+            EntryType::StreamCopy(offset, index) => {
+                ctx.parent_chain_push(id);
+                (repr.data.stream_copy(offset, &ctx)?, index)
+            }
+        };
+        (stream.obj_number(index)? == id.obj_number).then(|| stream.get(index, &ctx))?
+    }
+
     /// Whether the object can't be read though the file lists it, or may list it in an object
     /// stream that can't be read. An object that the file doesn't list, or lists as free, is null.
     pub fn may_have_lost(&self, id: ObjectIdentifier) -> bool {
@@ -479,22 +576,7 @@ impl XRef {
             return None;
         }
 
-        let mut streams = FxHashMap::default();
-        for (id, entry) in &map.xref_map {
-            if let EntryType::Normal(offset) = entry
-                && id.gen_number == 0
-            {
-                streams.insert(*offset, id.obj_number);
-            }
-        }
-        let place = |entry: &EntryType| match *entry {
-            EntryType::Normal(offset) => ObjectPlace::Offset(offset),
-            EntryType::ObjStream(stream, index) => ObjectPlace::Packed { stream, index },
-            EntryType::StreamCopy(offset, index) => match streams.get(&offset) {
-                Some(&stream) => ObjectPlace::Packed { stream, index },
-                None => ObjectPlace::Replaced,
-            },
-        };
+        let place = |entry: &EntryType| map.place(*entry, r.data.get().as_ref());
         let lost = map.lost.iter();
         let lost = lost.filter(|(id, _)| !map.xref_map.contains_key(id));
 
@@ -898,6 +980,27 @@ pub(crate) fn find_last_xref_pos(data: &[u8]) -> Option<usize> {
     finder.read_without_context::<i64>()?.try_into().ok()
 }
 
+/// What a file has of an object.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Found {
+    /// The object that its row in the table leads to.
+    Row(ObjectPlace),
+    /// A sound object with another number, as its row leads to that.
+    Misnumbered(ObjectPlace),
+    /// The newest copy that can be read, as its row leads elsewhere or the table can't be read.
+    Scanned {
+        /// Where the copy is.
+        place: ObjectPlace,
+        /// Whether a newer copy can't be read, or may be in an object stream that can't be.
+        newer_unread: bool,
+    },
+    /// Null: it has no row, a free one, or one that leads to nothing.
+    Nothing,
+    /// An object that can't be read, or that may be in an object stream that can't be, and where
+    /// it is if that is known.
+    Lost(Option<ObjectPlace>),
+}
+
 /// Where an object is in the file.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ObjectPlace {
@@ -938,6 +1041,22 @@ struct MapRepr {
     misnumbered: BTreeSet<usize>,
     /// Where a scan of the file found an object that parses, for the repair only.
     headers: Vec<(usize, ObjectIdentifier)>,
+}
+
+impl MapRepr {
+    fn place(&self, entry: EntryType, data: &[u8]) -> ObjectPlace {
+        match entry {
+            EntryType::Normal(offset) => ObjectPlace::Offset(offset),
+            EntryType::ObjStream(stream, index) => ObjectPlace::Packed { stream, index },
+            EntryType::StreamCopy(offset, index) => header_at(data, offset)
+                .filter(|id| id.gen_number == 0)
+                .filter(|id| self.xref_map.get(id) == Some(&EntryType::Normal(offset)))
+                .map_or(ObjectPlace::Replaced, |id| ObjectPlace::Packed {
+                    stream: id.obj_number,
+                    index,
+                }),
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -2972,5 +3091,401 @@ mod tests {
             let read = populate_xref_chain(pdf.as_ref(), pos, &mut XrefMap::default(), &mut budget);
             assert!(read.is_none() && budget.work.is_none(), "{name}");
         }
+    }
+
+    fn id(number: u32) -> ObjectIdentifier {
+        ObjectIdentifier::new(number, 0)
+    }
+
+    fn copy_at(offset: usize) -> Found {
+        Found::Scanned {
+            place: ObjectPlace::Offset(offset),
+            newer_unread: false,
+        }
+    }
+
+    fn row(offset: usize) -> Found {
+        Found::Row(ObjectPlace::Offset(offset))
+    }
+
+    fn opened(pdf: Vec<u8>, newest: usize) -> XRef {
+        root_xref(end(pdf, newest), b"").unwrap()
+    }
+
+    /// An object stream with these objects.
+    fn members(objects: &[(usize, &str)]) -> String {
+        let mut header = String::new();
+        let mut body = String::new();
+        for (number, object) in objects {
+            header += &format!("{number} {} ", body.len());
+            body += &format!("{object} ");
+        }
+        format!(
+            "<< /Type /ObjStm /N {} /First {} /Length {} >>\nstream\n{header}{body}\nendstream",
+            objects.len(),
+            header.len(),
+            header.len() + body.len()
+        )
+    }
+
+    const UNREAD: &str = "<< /Type /ObjStm /N 1 /First 4 /Length 3 /Filter /FlateDecode >>\n\
+                          stream\nabc\nendstream";
+
+    #[test]
+    fn an_answer_does_not_depend_on_what_was_read_before() {
+        for name in [
+            "custom/font_standard_widths_array.pdf",
+            "custom/lopdf_issue_449_2.pdf",
+            "custom/object_stream_wrong_index.pdf",
+            "custom/xref_invalid_offsets.pdf",
+            "load/concurrent_xref_repair.pdf",
+            "load/issue83.pdf",
+            "load/issue356.pdf",
+            "load/issue357.pdf",
+            "load/issue391.pdf",
+        ] {
+            let data = PdfData::from(std::fs::read(format!("../tests/pdfs/{name}")).unwrap());
+            let open =
+                || root_xref(data.clone(), b"").or_else(|_| fallback(data.clone(), b"").ok_or(()));
+            let [first, forward, backward] = [(); 3].map(|()| open().unwrap());
+            let mut places = first.object_places().unwrap();
+            places.sort_by_key(|(id, place)| match place {
+                ObjectPlace::Offset(offset) => (*offset, id.obj_number),
+                _ => (usize::MAX, id.obj_number),
+            });
+            let ids: Vec<_> = places.into_iter().map(|(id, _)| id).collect();
+            for id in &ids {
+                forward.get::<Object<'_>>(*id);
+            }
+            for id in ids.iter().rev() {
+                backward.get::<Object<'_>>(*id);
+            }
+            let highest = ids.iter().map(|id| id.obj_number).max().unwrap();
+            for id in ids.into_iter().chain([id(highest + 1)]) {
+                let alone = open().unwrap();
+                let expected = alone.look_up(id);
+                for (order, xref) in [
+                    ("alone", &alone),
+                    ("forward", &forward),
+                    ("backward", &backward),
+                ] {
+                    assert!(xref.look_up(id) == expected, "{name}, {id:?}, {order}");
+                    assert!(
+                        xref.get::<Object<'_>>(id) == expected.1,
+                        "{name}, {id:?}, {order}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_wrong_row_leaves_every_other_object_at_its_own_row() {
+        let (mut pdf, mut entries) = start();
+        entries.push(put(&mut pdf, 5, 50));
+        entries.push(put(&mut pdf, 6, members(&[(7, "70"), (8, "80")])));
+        let four = entries[2].1;
+        entries[2].1 = entries[3].1 + 3;
+        let stream = pdf.len();
+        pdf.extend(section(
+            "/W [1 2 1] /Index [7 2]",
+            &[2, 0, 6, 0, 2, 0, 6, 1],
+        ));
+        // A copy that no table lists.
+        put(&mut pdf, 5, 51);
+        let table = put_table(&mut pdf, &entries, &format!("/Prev {stream}"));
+        let xref = opened(pdf, table);
+
+        for _ in 0..2 {
+            for (number, at) in &entries {
+                if *number != 4 {
+                    assert_eq!(xref.find(id(*number as u32)), row(*at), "{number}");
+                }
+            }
+            for index in [0, 1] {
+                let place = ObjectPlace::Packed { stream: 6, index };
+                assert_eq!(xref.find(id(7 + index)), Found::Row(place));
+            }
+            assert_eq!(
+                numbers(&xref, [4, 5, 7, 8]),
+                [Some(40), Some(50), Some(70), Some(80)]
+            );
+            assert_eq!(xref.find(id(4)), copy_at(four));
+            assert!(!xref.is_rebuilt() && !xref.is_sound());
+        }
+    }
+
+    #[test]
+    fn an_object_that_no_row_lists_is_nothing_whatever_was_read() {
+        let (mut pdf, mut entries) = start();
+        entries.extend([5, 6, 7].map(|number| put(&mut pdf, number, number)));
+        entries[3].1 += 3;
+        // No table lists object 8.
+        put(&mut pdf, 8, 80);
+        let oldest = put_table(&mut pdf, &entries, "");
+        let own = [put(&mut pdf, 3, 30)];
+        let newest = put_table(&mut pdf, &own, &format!("/Prev {oldest}"));
+        let at = findr_needle(&pdf, b"trailer").unwrap();
+        pdf.splice(at..at, *b"6 1\n0000000000 00001 f \n");
+        let xref = opened(pdf, newest);
+        for _ in 0..2 {
+            for number in [6, 8, 9] {
+                assert_eq!(xref.look_up(id(number)), (Found::Nothing, None), "{number}");
+                assert_eq!(xref.get::<u32>(id(number)), None, "{number}");
+                assert!(!xref.may_have_lost(id(number)), "{number}");
+            }
+            assert_eq!(numbers(&xref, [5, 7]), [Some(5), Some(7)]);
+        }
+    }
+
+    /// Objects 1 to 5 with object 2 as the catalog, and a table with the number of its first row
+    /// one too high, whose first row is free. Each number goes with the place of its object.
+    fn shifted(rows: &[&str]) -> (Vec<u8>, Vec<(usize, usize)>, usize) {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let entries = vec![
+            put(&mut pdf, 1, 10),
+            put(&mut pdf, 2, "<< /Type /Catalog /Pages 3 0 R >>"),
+            put(&mut pdf, 3, "<< /Type /Pages /Kids [] /Count 0 >>"),
+            put(&mut pdf, 4, 40),
+            put(&mut pdf, 5, 50),
+        ];
+        let table = pdf.len();
+        let own = entries.iter().map(|(_, at)| format!("{at:010} 00000 n \n"));
+        let rows: Vec<_> = own.chain(rows.iter().map(ToString::to_string)).collect();
+        let count = rows.len() + 1;
+        let rows = rows.concat();
+        pdf.extend(
+            format!(
+                "xref\n1 {count}\n0000000000 65535 f \n{rows}trailer\n<< /Size 9 /Root 2 0 R >>\n"
+            )
+            .bytes(),
+        );
+        (pdf, entries, table)
+    }
+
+    #[test]
+    fn a_shifted_table_loses_no_object() {
+        let past = "0099999999 00000 n \n";
+        for (name, rows) in [("shifted", &[][..]), ("with rows past the end", &[past; 2])] {
+            let (pdf, entries, table) = shifted(rows);
+            let xref = opened(pdf, table);
+            for _ in 0..2 {
+                for (number, at) in &entries {
+                    let found = xref.find(id(*number as u32));
+                    assert_eq!(found, copy_at(*at), "{name}, {number}");
+                }
+                assert_eq!(
+                    numbers(&xref, [1, 4, 5]),
+                    [Some(10), Some(40), Some(50)],
+                    "{name}"
+                );
+                assert_eq!(xref.find(id(8)), Found::Nothing, "{name}");
+                assert!(!xref.is_rebuilt() && !xref.is_sound(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_free_row_counts_only_in_a_section_that_does_not_mislead() {
+        for misleads in [false, true] {
+            let (mut pdf, mut entries) = start();
+            entries.extend([5, 6].map(|number| put(&mut pdf, number, number)));
+            let oldest = put_table(&mut pdf, &entries, "");
+            // The place of the stream is written once it is known.
+            let own = [6, 7, 8].map(|number| put(&mut pdf, number, number * 10));
+            let mut rows = own;
+            for row in rows.iter_mut().skip(if misleads { 1 } else { 2 }) {
+                row.1 += 3;
+            }
+            let more = format!("/XRefStm 0000000000 /Prev {oldest}");
+            let newest = put_table(&mut pdf, &rows, &more);
+            let at = findr_needle(&pdf, b"trailer").unwrap();
+            pdf.splice(at..at, *b"5 1\n0000000000 00001 f \n");
+            let (_, five) = put(&mut pdf, 5, 51);
+            let nine = pdf.len();
+            pdf.extend(section("/W [1 2 1] /Index [3 1]", &[0, 0, 0, 0]));
+            let at = findr_needle(&pdf, b"/XRefStm ").unwrap() + 9;
+            pdf[at..at + 10].copy_from_slice(format!("{nine:010}").as_bytes());
+
+            let xref = opened(pdf, newest);
+            let expected = if misleads {
+                copy_at(five)
+            } else {
+                Found::Nothing
+            };
+            for _ in 0..2 {
+                assert_eq!(xref.find(id(5)), expected, "misleads: {misleads}");
+                assert_eq!(xref.find(id(3)), Found::Nothing, "misleads: {misleads}");
+                assert_eq!(numbers(&xref, [6, 7, 8]), [Some(60), Some(70), Some(80)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_newer_copy_that_nobody_can_read_is_told() {
+        let lost = "<< /A [1 >>";
+        // Copies of object 5, or objects under another number, and which of them is given.
+        for (name, copies, place, newer_unread) in [
+            ("one copy", &[(5, "50")][..], Some(0), false),
+            ("a newer one", &[(5, "50"), (5, "51")], Some(1), false),
+            (
+                "a damaged newer one",
+                &[(5, "50"), (5, lost)],
+                Some(0),
+                true,
+            ),
+            (
+                "a damaged older one",
+                &[(5, lost), (5, "50")],
+                Some(1),
+                false,
+            ),
+            (
+                "an unread stream after it",
+                &[(5, "50"), (6, UNREAD)],
+                Some(0),
+                true,
+            ),
+            (
+                "an unread stream before it",
+                &[(6, UNREAD), (5, "50")],
+                Some(1),
+                false,
+            ),
+            ("no copy that reads", &[(5, lost)], None, true),
+        ] {
+            let (mut pdf, mut entries) = start();
+            let places: Vec<_> = copies
+                .iter()
+                .map(|(number, copy)| put(&mut pdf, *number, copy).1)
+                .collect();
+            entries.push((5, entries[2].1 + 3));
+            let newest = put_table(&mut pdf, &entries, "");
+            let xref = opened(pdf, newest);
+            let expected = match place {
+                Some(index) => Found::Scanned {
+                    place: ObjectPlace::Offset(places[index]),
+                    newer_unread,
+                },
+                None => Found::Lost(Some(ObjectPlace::Offset(places[0]))),
+            };
+            let (found, object) = xref.look_up(id(5));
+            assert_eq!(found, expected, "{name}");
+            assert_eq!(object.is_some(), place.is_some(), "{name}");
+            assert_eq!(xref.may_have_lost(id(5)), place.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_object_in_an_older_copy_of_a_stream_is_told() {
+        for (name, newer, newer_unread) in [
+            ("one copy", None, false),
+            ("a newer one that cannot be read", Some(UNREAD), true),
+        ] {
+            let (mut pdf, mut entries) = start();
+            put(&mut pdf, 6, members(&[(7, "70")]));
+            if let Some(newer) = newer {
+                put(&mut pdf, 6, newer);
+            }
+            entries.push((6, entries[2].1 + 3));
+            let oldest = put_table(&mut pdf, &entries, "");
+            let newest = pdf.len();
+            let dict = format!("/W [1 1 1] /Index [7 1] /Prev {oldest}");
+            pdf.extend(section(&dict, &[2, 6, 0]));
+            let xref = opened(pdf, newest);
+            let place = ObjectPlace::Packed {
+                stream: 6,
+                index: 0,
+            };
+            let expected = if newer_unread {
+                Found::Scanned {
+                    place,
+                    newer_unread,
+                }
+            } else {
+                Found::Row(place)
+            };
+            assert_eq!(xref.find(id(7)), expected, "{name}");
+            assert_eq!(numbers(&xref, [7]), [Some(70)], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_row_that_leads_to_nothing_is_no_damage() {
+        let (mut pdf, mut entries) = start();
+        let string = put(&mut pdf, 5, "(a string)");
+        let table = |entries: &[(usize, usize)], mut pdf: Vec<u8>| {
+            let newest = put_table(&mut pdf, entries, "");
+            opened(pdf, newest)
+        };
+        entries.push(string);
+        for (name, at) in [
+            ("at 0", 0),
+            ("past the end", 1 << 20),
+            ("in an object", string.1 + 12),
+        ] {
+            let mut entries = entries.clone();
+            entries.push((6, at));
+            let xref = table(&entries, pdf.clone());
+            assert_eq!(xref.look_up(id(6)), (Found::Nothing, None), "{name}");
+            assert!(xref.is_sound() && !xref.may_have_lost(id(6)), "{name}");
+
+            let mut pdf = pdf.clone();
+            entries.push(put(&mut pdf, 7, UNREAD));
+            let xref = table(&entries, pdf);
+            assert!(matches!(xref.find(id(6)), Found::Lost(_)), "{name}");
+            assert!(!xref.is_sound(), "{name}");
+        }
+        let damaged = put(&mut pdf, 6, "<< /A [1 >>");
+        entries.push(damaged);
+        let xref = table(&entries, pdf);
+        let place = ObjectPlace::Offset(damaged.1);
+        assert_eq!(xref.look_up(id(6)), (Found::Lost(Some(place)), None));
+        assert!(!xref.is_sound());
+    }
+
+    #[test]
+    fn a_row_that_leads_to_another_object_is_one_whatever_type_is_asked_for() {
+        let (mut pdf, mut entries) = start();
+        let own = entries[2].1;
+        entries[2].1 = entries[0].1;
+        let newest = put_table(&mut pdf, &entries, "");
+        for read_first in [false, true] {
+            let xref = opened(pdf.clone(), newest);
+            if read_first {
+                xref.look_up(id(4));
+            }
+            assert_eq!(numbers(&xref, [4]), [Some(40)]);
+            assert_eq!(xref.get::<Dict<'_>>(id(4)), None);
+            assert_eq!(xref.find(id(4)), copy_at(own));
+        }
+    }
+
+    #[test]
+    fn an_object_with_the_header_of_another_is_misnumbered() {
+        let data = std::fs::read("../tests/pdfs/load/issue356.pdf").unwrap();
+        let xref = root_xref(data.into(), b"").unwrap();
+        let (found, object) = xref.look_up(id(41));
+        assert!(
+            matches!(found, Found::Misnumbered(ObjectPlace::Offset(_))),
+            "{found:?}"
+        );
+        assert!(object.is_some());
+        assert!(!xref.is_sound());
+    }
+
+    #[test]
+    fn a_file_opened_by_a_scan_is_not_sound() {
+        let (mut pdf, mut entries) = start();
+        entries.push(put(&mut pdf, 5, "<< /A [1 >>"));
+        let newest = put_table(&mut pdf, &entries[..3], "");
+        assert!(opened(pdf.clone(), newest).is_sound());
+
+        let xref = fallback(end(pdf, 0), b"").unwrap();
+        assert!(xref.is_rebuilt() && !xref.is_sound());
+        assert_eq!(xref.find(id(4)), copy_at(entries[2].1));
+        let place = ObjectPlace::Offset(entries[3].1);
+        assert_eq!(xref.look_up(id(5)), (Found::Lost(Some(place)), None));
+        assert_eq!(xref.look_up(id(6)), (Found::Nothing, None));
     }
 }
