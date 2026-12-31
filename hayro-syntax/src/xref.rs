@@ -1049,7 +1049,7 @@ impl XRef {
     }
 
     /// Whether the file was opened by its table, no part of that misleads, and every row leads to its
-    /// object or to nothing. Reads every object.
+    /// object. Reads every object.
     pub fn is_sound(&self) -> bool {
         let Inner::Some(repr) = &self.0 else {
             return false;
@@ -1057,8 +1057,7 @@ impl XRef {
         let table = &repr.table;
         !table.by_scan
             && table.meant_by_any(repr.data.get().as_ref()).is_none()
-            && (table.rows.keys())
-                .all(|id| matches!(self.find(*id), Found::Row(_) | Found::Nothing))
+            && (table.rows.keys()).all(|id| matches!(self.find(*id), Found::Row(_)))
     }
 
     /// Whether the object can't be read though the file has it, or may have it in an object stream
@@ -4895,6 +4894,34 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_copy_that_no_table_lists_does_not_count_beside_a_sound_row() {
+        for (name, newer) in [
+            ("a damaged one", (5, "<< /A [1 >>")),
+            ("a readable one", (5, "51")),
+            ("an unread stream", (8, UNREAD)),
+            ("a stream that can't be read", (6, UNREAD)),
+        ] {
+            let (mut pdf, mut entries) = start();
+            entries.push(put(&mut pdf, 5, 50));
+            entries.push(put(&mut pdf, 6, members(&[(7, "70")])));
+            let oldest = put_table(&mut pdf, &entries, "");
+            let newest = pdf.len();
+            let dict = format!("/W [1 1 1] /Index [7 1] /Prev {oldest}");
+            pdf.extend(section(&dict, &[2, 6, 0]));
+            put(&mut pdf, newer.0, newer.1);
+            let xref = opened(pdf, newest);
+            let packed = ObjectPlace::Packed {
+                stream: 6,
+                index: 0,
+            };
+            let expected = [(5, row(entries[3].1)), (7, Found::Row(packed))];
+            assert_finds(&xref, &expected, name);
+            assert_eq!(numbers(&xref, [5, 7]), [Some(50), Some(70)], "{name}");
+            assert!(xref.is_sound(), "{name}");
+        }
+    }
+
+    #[test]
     fn a_row_that_leads_to_nothing_is_no_damage() {
         let (mut pdf, mut entries) = start();
         let string = put(&mut pdf, 5, "(a string)");
@@ -4912,7 +4939,7 @@ mod tests {
             entries.push((6, at));
             let xref = table(&entries, pdf.clone());
             assert_eq!(xref.look_up(id(6)), (Found::Nothing, None), "{name}");
-            assert!(xref.is_sound() && !xref.may_have_lost(id(6)), "{name}");
+            assert!(!xref.is_sound() && !xref.may_have_lost(id(6)), "{name}");
 
             let mut pdf = pdf.clone();
             entries.push(put(&mut pdf, 7, UNREAD));
