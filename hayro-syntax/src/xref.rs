@@ -562,6 +562,51 @@ fn decryptor_for(
     decryptor_from(&encrypt, &trailer.dict, password)
 }
 
+fn is_object_stream(dict: &Dict<'_>) -> bool {
+    dict.get::<Name<'_>>(TYPE).as_deref() == Some(b"ObjStm")
+        || (dict.contains_key(N) && dict.contains_key(FIRST))
+}
+
+/// The object stream at `copy`, decrypted and decoded, if it can be read.
+fn unpack_one(data: &[u8], copy: &Copy, decryptor: Option<&Decryptor>) -> Option<ObjectStream> {
+    let mut reader = Reader::new(&data[copy.offset..]);
+    let stream = reader
+        .read_with_context::<IndirectObject<Stream<'_>>>(&ReaderContext::dummy())?
+        .get();
+    if !is_object_stream(stream.dict()) {
+        return None;
+    }
+    let raw = stream.raw_data().into_owned();
+    let decrypted = match decryptor {
+        None => raw,
+        Some(decryptor) => decryptor.decrypt(copy.id, &raw, DecryptionTarget::Stream)?,
+    };
+    let plain = Stream::new(&decrypted, stream.dict().clone());
+    ObjectStream::new(&plain)
+}
+
+/// The members of `stream_copy`, and whether its list of members cannot be read.
+fn packed_copies(stream_copy: &Copy, stream: &ObjectStream) -> (Vec<Copy>, bool) {
+    let Some(members) = &stream.members else {
+        return (vec![], true);
+    };
+    let ctx = ReaderContext::dummy();
+    let mut packed = vec![];
+    for (index, (number, _)) in members.iter().enumerate() {
+        let index = index as u32;
+        let readable = stream.obj_number(index) == Some(*number)
+            && stream.get::<Object<'_>>(index, &ctx).is_some();
+        packed.push(Copy {
+            id: ObjectIdentifier::new(*number, 0),
+            offset: stream_copy.offset,
+            past: stream_copy.past,
+            readable,
+            packed: Some(index),
+        });
+    }
+    (packed, false)
+}
+
 const DUMMY_XREF: XRef = XRef(Inner::Dummy);
 
 /// An xref table.
@@ -2520,6 +2565,37 @@ mod tests {
         let found = trailers(&plain, &copies);
         assert_eq!(found.len(), 1);
         assert!(decryptor_for(&found[0], &plain, &copies, b"").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_scan_unpacks_an_encrypted_object_stream_with_its_decryptor() {
+        let data = std::fs::read("../tests/pdfs/custom/catalog-in-objstm-aes.pdf").unwrap();
+        let copies = walk(&data, &candidates(&data));
+        let found = trailers(&data, &copies);
+        let decryptor = decryptor_for(found.last().unwrap(), &data, &copies, b"").unwrap();
+        let streams: Vec<_> = copies
+            .iter()
+            .filter(|copy| copy.readable)
+            .filter(|copy| unpack_one(&data, copy, decryptor.as_ref()).is_some())
+            .collect();
+        assert!(!streams.is_empty());
+        let ctx = ReaderContext::dummy();
+        let catalog = streams.iter().any(|copy| {
+            let stream = unpack_one(&data, copy, decryptor.as_ref()).unwrap();
+            let (packed, unread) = packed_copies(copy, &stream);
+            !unread
+                && packed.iter().any(|member| {
+                    member.readable
+                        && stream
+                            .get::<Dict<'_>>(member.packed.unwrap(), &ctx)
+                            .is_some_and(|dict| dict.contains_key(PAGES))
+                })
+        });
+        assert!(catalog);
+        assert!(streams
+            .iter()
+            .all(|copy| unpack_one(&data, copy, None)
+                .is_none_or(|stream| packed_copies(copy, &stream).0.iter().all(|m| !m.readable))));
     }
 
     #[test]
