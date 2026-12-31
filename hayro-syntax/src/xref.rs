@@ -52,11 +52,17 @@ pub(crate) fn root_xref(data: PdfData, password: &[u8]) -> Result<XRef, XRefErro
     )
 }
 
-pub(crate) fn fallback(data: PdfData, password: &[u8]) -> Option<XRef> {
-    let scan = Scan::of(data.as_ref(), password).ok()?;
-    let input = scan.input?;
-
-    XRef::new(data.clone(), Table::of_scan(scan), input, password).ok()
+pub(crate) fn fallback(data: PdfData, password: &[u8]) -> Result<Option<XRef>, XRefError> {
+    let scan = Scan::of(&data, password)?;
+    let Some(input) = scan.input else {
+        return Ok(None);
+    };
+    let copies = Copies::new(scan.copies, scan.unread_streams);
+    match XRef::new(data.clone(), Table::of_copies(copies), input, password) {
+        Ok(xref) => Ok(Some(xref)),
+        Err(XRefError::Encryption(error)) => Err(XRefError::Encryption(error)),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Where the numbers before an `obj` start, and what they read as.
@@ -367,22 +373,31 @@ fn is_object_stream(dict: &Dict<'_>) -> bool {
         || (dict.contains_key(N) && dict.contains_key(FIRST))
 }
 
+/// The file through the plain copies alone, with `decryptor` if any.
+fn plain_xref(data: &PdfData, copies: &[Copy], decryptor: &Option<Decryptor>) -> XRef {
+    XRef(Inner::Some(Arc::new(SomeRepr {
+        data: Arc::new(Data::new(data.clone())),
+        table: Arc::new(Table::of_copies(Copies::new(copies.to_vec(), vec![]))),
+        metadata: Arc::new(Metadata::default()),
+        decryptor: decryptor.clone().map(Arc::new),
+        has_ocgs: false,
+        password: vec![],
+        trailer_data: TrailerData::dummy(),
+    })))
+}
+
 /// The object stream at `copy`, decrypted and decoded, if it can be read.
-fn unpack_one(data: &[u8], copy: &Copy, decryptor: Option<&Decryptor>) -> Option<ObjectStream> {
+fn unpack_one(data: &[u8], copy: &Copy, ctx: &ReaderContext<'_>) -> Option<ObjectStream> {
+    let mut ctx = ctx.clone();
+    ctx.set_obj_number(copy.id);
     let mut reader = Reader::new(&data[copy.offset..]);
     let stream = reader
-        .read_with_context::<IndirectObject<Stream<'_>>>(&ReaderContext::dummy())?
+        .read_with_context::<IndirectObject<Stream<'_>>>(&ctx)?
         .get();
     if !is_object_stream(stream.dict()) {
         return None;
     }
-    let raw = stream.raw_data().into_owned();
-    let decrypted = match decryptor {
-        None => raw,
-        Some(decryptor) => decryptor.decrypt(copy.id, &raw, DecryptionTarget::Stream)?,
-    };
-    let plain = Stream::new(&decrypted, stream.dict().clone());
-    ObjectStream::new(&plain)
+    ObjectStream::new(&stream)
 }
 
 /// The members of `stream_copy`, and whether its list of members cannot be read.
@@ -449,6 +464,35 @@ fn encrypt_key(trailer: &Trailer<'_>) -> Vec<u8> {
     }
 }
 
+fn unpack_pass(
+    bytes: &[u8],
+    data: &PdfData,
+    plain: &[Copy],
+    decryptor: &Option<Decryptor>,
+    key: &[u8],
+    attempted: &mut BTreeSet<(usize, Vec<u8>)>,
+    packed: &mut Vec<Copy>,
+    streams: &mut FxHashMap<usize, ObjectStream>,
+) {
+    let prelim = plain_xref(data, plain, decryptor);
+    let ctx = ReaderContext::new(&prelim, false);
+    for copy in plain
+        .iter()
+        .filter(|copy| copy.readable && object_stream_dict(bytes, copy).is_some())
+    {
+        if !attempted.insert((copy.offset, key.to_vec())) {
+            continue;
+        }
+        if let Some(stream) = unpack_one(bytes, copy, &ctx) {
+            let (members, unread) = packed_copies(copy, &stream);
+            packed.extend(members);
+            if !unread {
+                streams.entry(copy.offset).or_insert(stream);
+            }
+        }
+    }
+}
+
 /// Every copy in a file, and what reads of it, as a pure function of the file.
 struct Scan<'a> {
     copies: Vec<Copy>,
@@ -458,9 +502,10 @@ struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
-    fn of(data: &'a [u8], password: &[u8]) -> Result<Self, XRefError> {
-        let plain = walk(data, &candidates(data));
-        let found = trailers(data, &plain);
+    fn of(data: &'a PdfData, password: &[u8]) -> Result<Self, XRefError> {
+        let bytes = data.as_ref();
+        let plain = walk(bytes, &candidates(bytes));
+        let found = trailers(bytes, &plain);
         let encrypted = found.iter().any(|t| t.dict.contains_key(ENCRYPT));
 
         let mut streams: FxHashMap<usize, ObjectStream> = FxHashMap::default();
@@ -470,8 +515,21 @@ impl<'a> Scan<'a> {
         let mut chosen: Option<Trailer<'a>> = None;
         let mut fallback_trailer: Option<Trailer<'a>> = None;
 
+        if !encrypted {
+            unpack_pass(
+                bytes,
+                data,
+                &plain,
+                &None,
+                &[],
+                &mut attempted,
+                &mut packed,
+                &mut streams,
+            );
+        }
+
         for trailer in found.iter().rev() {
-            let decryptor = match decryptor_for(trailer, data, &plain, password) {
+            let decryptor = match decryptor_for(trailer, bytes, &plain, password) {
                 Ok(decryptor) => decryptor,
                 Err(error) => {
                     if first_error.is_none() {
@@ -483,25 +541,16 @@ impl<'a> Scan<'a> {
             if fallback_trailer.is_none() {
                 fallback_trailer = Some(trailer.clone());
             }
-            let key = encrypt_key(trailer);
-            for copy in plain
-                .iter()
-                .filter(|copy| copy.readable && object_stream_dict(data, copy).is_some())
-            {
-                if !attempted.insert((copy.offset, key.clone())) {
-                    continue;
-                }
-                match unpack_one(data, copy, decryptor.as_ref()) {
-                    Some(stream) => {
-                        let (members, unread) = packed_copies(copy, &stream);
-                        packed.extend(members);
-                        if !unread {
-                            streams.entry(copy.offset).or_insert(stream);
-                        }
-                    }
-                    None => {}
-                }
-            }
+            unpack_pass(
+                bytes,
+                data,
+                &plain,
+                &decryptor,
+                &encrypt_key(trailer),
+                &mut attempted,
+                &mut packed,
+                &mut streams,
+            );
             let mut copies = plain.clone();
             copies.extend(packed.iter().copied());
             copies.sort_by_key(|copy| copy.offset);
@@ -514,7 +563,7 @@ impl<'a> Scan<'a> {
                         .rev()
                         .find(|copy| copy.readable && copy.id == id)
                         .is_some_and(|copy| {
-                            copy_dict_is(data, copy, &streams, |dict| dict.contains_key(PAGES))
+                            copy_dict_is(bytes, copy, &streams, |dict| dict.contains_key(PAGES))
                         })
                 }
                 None => false,
@@ -540,16 +589,16 @@ impl<'a> Scan<'a> {
             .iter()
             .filter(|copy| match copy.readable {
                 true => {
-                    object_stream_dict(data, copy).is_some() && !streams.contains_key(&copy.offset)
+                    object_stream_dict(bytes, copy).is_some() && !streams.contains_key(&copy.offset)
                 }
-                false => looks_like_an_object_stream(data, copy.offset),
+                false => looks_like_an_object_stream(bytes, copy.offset),
             })
             .map(|copy| copy.offset)
             .collect();
 
         let last_catalog = copies.iter().rev().find(|copy| {
             copy.readable
-                && copy_dict_is(data, copy, &streams, |dict| {
+                && copy_dict_is(bytes, copy, &streams, |dict| {
                     dict.get::<Name<'_>>(TYPE).as_deref() == Some(b"Catalog")
                 })
         });
@@ -589,15 +638,14 @@ struct Copies {
 }
 
 impl Copies {
-    fn new(scan: Scan<'_>) -> Self {
-        let in_file_order = scan.copies;
+    fn new(in_file_order: Vec<Copy>, unread_streams: Vec<usize>) -> Self {
         let count = u32::try_from(in_file_order.len()).unwrap_or(u32::MAX);
         let mut by_id: Vec<_> = (0..count).collect();
         by_id.sort_by_key(|index| in_file_order[*index as usize].id);
         Self {
             in_file_order,
             by_id,
-            unread_streams: scan.unread_streams,
+            unread_streams,
         }
     }
 
@@ -957,10 +1005,7 @@ impl XRef {
     fn copies(&self) -> Option<&Copies> {
         match &self.0 {
             Inner::Dummy => None,
-            Inner::Some(repr) => {
-                let data = repr.data.get().as_ref();
-                Some(repr.table.copies(data, &repr.password))
-            }
+            Inner::Some(repr) => Some(repr.table.copies(repr.data.get(), &repr.password)),
         }
     }
 
@@ -1459,8 +1504,7 @@ impl Table {
     }
 
     /// The newest copy of each object that can be read.
-    fn of_scan(scan: Scan<'_>) -> Self {
-        let copies = Copies::new(scan);
+    fn of_copies(copies: Copies) -> Self {
         let readable = copies.in_file_order.iter().filter(|copy| copy.readable);
         Self {
             rows: readable.map(|copy| (copy.id, copy.entry())).collect(),
@@ -1479,9 +1523,10 @@ impl Table {
     }
 
     /// Made of the file alone, as an object that is read here could wait for it.
-    fn copies(&self, data: &[u8], password: &[u8]) -> &Copies {
-        self.copies.get_or_init(|| {
-            Scan::of(data, password).map_or_else(|_| Copies::unknown(), Copies::new)
+    fn copies(&self, data: &PdfData, password: &[u8]) -> &Copies {
+        self.copies.get_or_init(|| match Scan::of(data, password) {
+            Ok(scan) => Copies::new(scan.copies, scan.unread_streams),
+            Err(_) => Copies::unknown(),
         })
     }
 
@@ -2488,6 +2533,10 @@ mod tests {
         ObjectIdentifier::new(number, 0)
     }
 
+    fn scan_of(pdf: impl Into<PdfData>) -> XRef {
+        fallback(pdf.into(), b"").unwrap().unwrap()
+    }
+
     #[test]
     fn circular_prev_chain() {
         let mut pdf = b"%PDF-1.0\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec();
@@ -2592,7 +2641,7 @@ mod tests {
                 pdf.push_str(&format!("{number} 0 obj\n{body}\nendobj\n"));
             }
             pdf.push_str("trailer\n<< /Root 1 0 R >>\n");
-            let xref = fallback(pdf.into_bytes().into(), b"").unwrap();
+            let xref = scan_of(pdf.into_bytes());
             let read = |number| {
                 let text = xref.get::<object::String<'_>>(id(number))?;
                 Some(core::str::from_utf8(&text).unwrap().to_string())
@@ -2952,27 +3001,32 @@ mod tests {
         let copies = walk(&data, &candidates(&data));
         let found = trailers(&data, &copies);
         let decryptor = decryptor_for(found.last().unwrap(), &data, &copies, b"").unwrap();
+        let pdf_data = PdfData::from(data.clone());
+        let prelim = plain_xref(&pdf_data, &copies, &decryptor);
+        let ctx = ReaderContext::new(&prelim, false);
+        let plain_prelim = plain_xref(&pdf_data, &copies, &None);
+        let plain_ctx = ReaderContext::new(&plain_prelim, false);
         let streams: Vec<_> = copies
             .iter()
             .filter(|copy| copy.readable)
-            .filter(|copy| unpack_one(&data, copy, decryptor.as_ref()).is_some())
+            .filter(|copy| unpack_one(&data, copy, &ctx).is_some())
             .collect();
         assert!(!streams.is_empty());
-        let ctx = ReaderContext::dummy();
+        let member_ctx = ReaderContext::dummy();
         let catalog = streams.iter().any(|copy| {
-            let stream = unpack_one(&data, copy, decryptor.as_ref()).unwrap();
+            let stream = unpack_one(&data, copy, &ctx).unwrap();
             let (packed, unread) = packed_copies(copy, &stream);
             !unread
                 && packed.iter().any(|member| {
                     member.readable
                         && stream
-                            .get::<Dict<'_>>(member.packed.unwrap(), &ctx)
+                            .get::<Dict<'_>>(member.packed.unwrap(), &member_ctx)
                             .is_some_and(|dict| dict.contains_key(PAGES))
                 })
         });
         assert!(catalog);
         assert!(streams.iter().all(|copy| {
-            unpack_one(&data, copy, None)
+            unpack_one(&data, copy, &plain_ctx)
                 .is_none_or(|stream| packed_copies(copy, &stream).0.iter().all(|m| !m.readable))
         }));
     }
@@ -3154,7 +3208,7 @@ mod tests {
         ];
         assert_eq!(places, expected);
         // Without the table, only what the file itself shows.
-        let xref = fallback(pdf.into_bytes().into(), b"").unwrap();
+        let xref = scan_of(pdf.into_bytes());
         assert_eq!(lost(&xref), [5, 7]);
     }
 
@@ -3283,7 +3337,7 @@ mod tests {
                 let pdf = updated(3, put_section, &more);
                 let read = root_xref(pdf.clone(), b"");
                 assert!(matches!(read, Err(XRefError::Unknown)), "{kind}, {more}");
-                let xref = fallback(pdf, b"").unwrap();
+                let xref = scan_of(pdf);
                 assert!(xref.is_rebuilt(), "{kind}, {more}");
                 assert_eq!(
                     numbers(&xref, [3, 4]),
@@ -3820,9 +3874,8 @@ mod tests {
             "load/issue391.pdf",
         ] {
             let data = PdfData::from(std::fs::read(format!("../tests/pdfs/{name}")).unwrap());
-            let open =
-                || root_xref(data.clone(), b"").or_else(|_| fallback(data.clone(), b"").ok_or(()));
-            let [first, forward, backward] = [(); 3].map(|()| open().unwrap());
+            let open = || root_xref(data.clone(), b"").unwrap_or_else(|_| scan_of(data.clone()));
+            let [first, forward, backward] = [(); 3].map(|()| open());
             let mut places = first.object_places().unwrap();
             places.sort_by_key(|(id, place)| match place {
                 ObjectPlace::Offset(offset) => (*offset, id.obj_number),
@@ -3837,7 +3890,7 @@ mod tests {
             }
             let highest = ids.iter().map(|id| id.obj_number).max().unwrap();
             for id in ids.into_iter().chain([id(highest + 1)]) {
-                let alone = open().unwrap();
+                let alone = open();
                 let expected = alone.look_up(id);
                 for (order, xref) in [
                     ("alone", &alone),
@@ -4275,7 +4328,7 @@ mod tests {
         let newest = put_table(&mut pdf, &entries[..3], "");
         assert!(opened(pdf.clone(), newest).is_sound());
 
-        let xref = fallback(end(pdf, 0), b"").unwrap();
+        let xref = scan_of(pdf);
         assert!(xref.is_rebuilt() && !xref.is_sound());
         assert_eq!(xref.find(id(4)), copy_at(entries[2].1));
         let place = ObjectPlace::Offset(entries[3].1);
