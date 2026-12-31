@@ -1304,7 +1304,8 @@ impl XRef {
     where
         T: ObjectLike<'a>,
     {
-        let (found, object) = self.look_in_copies(id, false, ctx);
+        let is_doubted = meant.is_some_and(|meant| meant.is_in_doubt(id.obj_number));
+        let (found, object) = self.look_in_copies(id, is_doubted, ctx);
         let (Inner::Some(repr), None, Some(copies)) = (&self.0, found.place(), self.copies())
         else {
             return (found, object);
@@ -1681,11 +1682,8 @@ impl Table {
             let misleads = |section: &Section| section.misleads(data, &self.rows);
             let mut meant = Meant::default();
             let mut listed = Listed::new(&mut meant.rows);
-            listed.meaning = Some(Meaning {
-                data,
-                misleads: self.sections.iter().map(misleads).collect(),
-                ..Meaning::default()
-            });
+            let misleads = self.sections.iter().map(misleads).collect();
+            listed.meaning = Some(Meaning::new(data, &self.rows, misleads));
             let pos = find_last_xref_pos(data)?;
             populate_xref_chain(data, pos, &mut listed, &mut Budget::new(data.len()))?;
             meant.listed = listed.numbers;
@@ -1702,12 +1700,12 @@ struct Meant {
     rows: XrefMap,
     /// The numbers with a row, also a free one.
     listed: Numbers,
-    /// `None` if each free row is known to be meant for its number.
+    /// `None` if each row is known to be meant for its number, or how far it is off.
     doubt: Option<Numbers>,
 }
 
 impl Meant {
-    /// Whether an object without a row here may have one.
+    /// Whether the row of an object here, or that it has none, may be meant for another.
     fn is_in_doubt(&self, number: u32) -> bool {
         (self.doubt.as_ref())
             .is_some_and(|doubted| doubted.contains(number) || !self.listed.contains(number))
@@ -1902,17 +1900,29 @@ impl Section {
         *self.misleads.get_or_init(|| {
             let (mut right, mut shifted) = (0, 0);
             for (id, offset) in &self.kept {
-                match header_at(data, *offset) {
-                    Some(header) if header.obj_number == id.obj_number => right += 1,
-                    Some(header) if rows.get(&header) != Some(&EntryType::Normal(*offset)) => {
-                        shifted += 1;
-                    }
-                    _ => {}
+                match meant_by(data, rows, *id, *offset) {
+                    Some(meant) if meant.obj_number == id.obj_number => right += 1,
+                    Some(_) => shifted += 1,
+                    None => {}
                 }
             }
             shifted > right
         })
     }
+}
+
+/// The object that a row was meant for, by the one it leads to. `None` if the row says nothing about
+/// the numbers: it leads to no header, or to another object that has its own row as `rows` are
+/// written.
+fn meant_by(
+    data: &[u8],
+    rows: &XrefMap,
+    id: ObjectIdentifier,
+    offset: usize,
+) -> Option<ObjectIdentifier> {
+    let header = header_at(data, offset)?;
+    let is_right = header.obj_number == id.obj_number;
+    (is_right || rows.get(&header) != Some(&EntryType::Normal(offset))).then_some(header)
 }
 
 /// The header that a row leads to. Whether an object begins there is up to the row.
@@ -1963,48 +1973,70 @@ struct Listed<'a> {
 }
 
 /// What it takes to tell what the rows of the sections that mislead were meant for.
-#[derive(Default)]
 struct Meaning<'a> {
     data: &'a [u8],
+    written: &'a XrefMap,
     /// Which sections do.
     misleads: Vec<bool>,
     is_misled: bool,
     /// The rows of the subsection that is read. Those without an object have no entry.
-    rows: Vec<(ObjectIdentifier, Option<EntryType>)>,
-    /// The numbers of free rows that may be meant for others, `None` without such a subsection.
+    rows: Vec<MisledRow>,
+    /// The rows of the section that may be meant for other numbers, nobody knows which.
+    open: Vec<MisledRow>,
+    /// How far off the other rows of the section are.
+    shifts: BTreeSet<i64>,
+    /// The numbers that open rows may be meant for, `None` without such a row.
     doubt: Option<Numbers>,
 }
 
-impl Meaning<'_> {
-    fn header(&self, entry: Option<EntryType>) -> Option<ObjectIdentifier> {
+type MisledRow = (ObjectIdentifier, Option<EntryType>);
+
+impl<'a> Meaning<'a> {
+    fn new(data: &'a [u8], written: &'a XrefMap, misleads: Vec<bool>) -> Self {
+        Self {
+            data,
+            written,
+            misleads,
+            is_misled: false,
+            rows: vec![],
+            open: vec![],
+            shifts: BTreeSet::new(),
+            doubt: None,
+        }
+    }
+
+    fn meant_by(&self, (id, entry): MisledRow) -> Option<ObjectIdentifier> {
         match entry? {
-            EntryType::Normal(offset) => header_at(self.data, offset),
+            EntryType::Normal(offset) => meant_by(self.data, self.written, id, offset),
             _ => None,
         }
     }
 
-    /// How far most of the rows that lead to an object are from its number, `None` if they differ.
+    /// How far most of the rows that say something are off, `None` if they differ.
     fn shift(&self) -> Option<i64> {
-        let mut shifts: Vec<_> = self
-            .rows
-            .iter()
-            .filter_map(|(id, entry)| {
-                let header = self.header(*entry)?;
-                Some(i64::from(header.obj_number) - i64::from(id.obj_number))
-            })
-            .collect();
-        if shifts.is_empty() {
-            return Some(0);
-        }
+        let shift = |row: &MisledRow| Some(distance(row.0, self.meant_by(*row)?));
+        let mut shifts: Vec<_> = self.rows.iter().filter_map(shift).collect();
         // What more than half of them are is also in the middle.
         shifts.sort_unstable();
-        let middle = shifts[shifts.len() / 2];
+        let middle = *shifts.get(shifts.len() / 2)?;
         let same = shifts.iter().filter(|shift| **shift == middle).count();
         (same * 2 > shifts.len()).then_some(middle)
     }
 }
 
+fn distance(from: ObjectIdentifier, to: ObjectIdentifier) -> i64 {
+    i64::from(to.obj_number) - i64::from(from.obj_number)
+}
+
+fn moved(id: ObjectIdentifier, shift: i64) -> Option<ObjectIdentifier> {
+    let number = u32::try_from(i64::from(id.obj_number) + shift).ok()?;
+    Some(ObjectIdentifier::new(number, id.gen_number))
+}
+
 impl<'a> Listed<'a> {
+    /// In one section. With more there is no pattern.
+    const MAX_SHIFTS: usize = 8;
+
     fn new(map: &'a mut XrefMap) -> Self {
         Self {
             map,
@@ -2096,45 +2128,86 @@ impl<'a> Listed<'a> {
         budget.work.map(drop)
     }
 
-    /// Lists the rows of a subsection that misleads: one that leads to an object is of that, the
-    /// others are as far off as most of those.
+    /// Lists the rows of a subsection that misleads: one that is off by itself is of the object it
+    /// leads to, the others are as far off as most of those. Without such a shift they stay open.
     fn end_subsection(&mut self, budget: &mut Budget) -> Option<()> {
         let Some(mut meaning) = self.meaning.take_if(|meaning| meaning.is_misled) else {
             return Some(());
         };
-        let shift = meaning.shift();
-        let highest = budget.number;
-        let moved = |id: ObjectIdentifier| {
-            let number = i64::from(id.obj_number) + shift.unwrap_or(0);
-            let number = u32::try_from(number).ok()?;
-            (number <= highest).then_some(ObjectIdentifier::new(number, id.gen_number))
-        };
-        let (used, free): (Vec<_>, Vec<_>) = core::mem::take(&mut meaning.rows)
-            .into_iter()
-            .partition(|(_, entry)| entry.is_some());
-        for (id, entry) in used {
-            let meant = match entry {
-                Some(EntryType::Normal(_)) => meaning.header(entry).or_else(|| moved(id)),
-                _ => Some(id),
-            };
-            if let (Some(id), Some(entry)) = (meant, entry)
-                && id.obj_number <= highest
+        let common = meaning.shift();
+        let mut rows = core::mem::take(&mut meaning.rows);
+        let mut free = vec![];
+        let mut listed = Some(());
+        rows.retain(|row| {
+            let (id, entry) = *row;
+            let own = meaning.meant_by(*row);
+            if let Some(own) = own
+                && meaning.shifts.len() <= Self::MAX_SHIFTS + 1
             {
-                self.add(id, entry, budget)?;
+                meaning.shifts.insert(distance(id, own));
             }
-        }
-        for id in free.into_iter().filter_map(|(id, _)| moved(id)) {
-            let is_new = !self.numbers.contains(id.obj_number);
-            self.add_none(id.obj_number, budget);
-            if shift.is_none() && is_new {
-                meaning.doubt.get_or_insert_default().insert(id.obj_number);
+            let is_packed = entry.is_some_and(|entry| entry.packed().is_some());
+            let meant = match common {
+                Some(_) if is_packed => Some(id),
+                Some(shift) => own.or_else(|| moved(id, shift)),
+                None if own.is_some() => own,
+                // The head of the free rows is no object.
+                None => return id.obj_number != 0,
+            };
+            if let Some(id) = meant.filter(|id| id.obj_number <= budget.number) {
+                match entry {
+                    Some(entry) if listed.is_some() => listed = self.add(id, entry, budget),
+                    Some(_) => {}
+                    None => free.push(id.obj_number),
+                }
             }
+            false
+        });
+        for number in free {
+            self.add_none(number, budget);
         }
-        if shift.is_none() {
-            meaning.doubt.get_or_insert_default();
+        match meaning.open.is_empty() {
+            true => meaning.open = rows,
+            false => meaning.open.append(&mut rows),
         }
         self.meaning = Some(meaning);
-        Some(())
+        listed
+    }
+
+    /// Puts what the open rows of a section may be meant for in doubt: their own numbers, and those
+    /// moved by each shift that is seen in the section. Returns whether older sections count: with
+    /// too many shifts every number may be meant.
+    fn end_section(&mut self, budget: &mut Budget) -> Option<bool> {
+        let Some(mut meaning) = self.meaning.take() else {
+            return Some(true);
+        };
+        let open = core::mem::take(&mut meaning.open);
+        let mut shifts = core::mem::take(&mut meaning.shifts);
+        shifts.remove(&0);
+        let is_pattern = open.is_empty() || shifts.len() <= Self::MAX_SHIFTS;
+        if !open.is_empty() {
+            let doubt = meaning.doubt.get_or_insert_default();
+            for (id, entry) in &open {
+                if let Some(entry) = entry
+                    && id.obj_number <= budget.number
+                    && !self.numbers.contains(id.obj_number)
+                {
+                    self.add(*id, *entry, budget)?;
+                    doubt.insert(id.obj_number);
+                }
+            }
+            shifts.insert(0);
+            for (id, _) in open.iter().filter(|_| is_pattern) {
+                let numbers = shifts.iter().filter_map(|shift| moved(*id, *shift));
+                for id in numbers.filter(|id| id.obj_number <= budget.number) {
+                    if self.numbers.insert(id.obj_number) {
+                        doubt.insert(id.obj_number);
+                    }
+                }
+            }
+        }
+        self.meaning = Some(meaning);
+        Some(is_pattern)
     }
 }
 
@@ -2177,6 +2250,9 @@ fn populate_xref_chain<'a>(
         match stream {
             Some(stream) => listed.add_hybrid(data, start, stream, budget)?,
             None => listed.add_section(data, start, budget)?,
+        }
+        if !listed.end_section(budget)? {
+            break;
         }
     }
 
@@ -4488,12 +4564,13 @@ mod tests {
         let (mut pdf, mut entries) = start();
         entries.extend([5, 6, 12].map(|number| put(&mut pdf, number, number)));
         let oldest = put_table(&mut pdf, &entries, "");
-        let (four, five) = (entries[2].1, entries[3].1);
+        let (four, five, twelve) = (entries[2].1, entries[3].1, entries[5].1);
         let (_, six) = put(&mut pdf, 6, 61);
         for (name, number, at, expected) in [
             ("to its object", 6, six, [row(five), row(six)]),
             ("past the header", 6, six + 3, [row(five), copy_at(six)]),
             ("to another object", 6, four, [row(five), copy_at(six)]),
+            // It may be another object that is freed.
             ("to the next object", 5, six, [copy_at(five), copy_at(six)]),
         ] {
             let mut pdf = pdf.clone();
@@ -4501,13 +4578,20 @@ mod tests {
             let rows: [(_, &[_]); 2] = [(number, &[Some(at)]), (12, &[None])];
             let newest = put_rows(&mut pdf, &rows, 1, &more);
             let xref = opened(pdf, newest);
+            let is_known = number == 6;
+            let freed = if is_known {
+                Found::Nothing
+            } else {
+                doubted(twelve)
+            };
             let [five, six] = expected;
-            let expected = [(4, row(four)), (5, five), (6, six), (12, Found::Nothing)];
+            let expected = [(4, row(four)), (5, five), (6, six), (12, freed)];
             assert_finds(&xref, &expected, name);
             assert_eq!(numbers(&xref, [5, 6]), [Some(5), Some(61)], "{name}");
             assert!(!xref.may_have_lost(id(12)), "{name}");
             let places = xref.object_places().unwrap();
-            assert!(places.iter().all(|(listed, _)| *listed != id(12)), "{name}");
+            let is_there = places.iter().any(|(listed, _)| *listed == id(12));
+            assert_eq!(is_there, !is_known, "{name}");
         }
     }
 
@@ -4547,6 +4631,7 @@ mod tests {
         let newest = put_rows(&mut pdf, &rows, 1, &more);
         let expected = [
             (4, row(old(4))),
+            (5, doubted(old(5))),
             (6, copy_at(six)),
             (8, copy_at(eight)),
             (23, row(old(23))),
@@ -4558,6 +4643,113 @@ mod tests {
         let places = xref.object_places().unwrap();
         assert!(places.iter().any(|(listed, _)| *listed == id(30)));
         assert!(places.iter().all(|(listed, _)| *listed != id(31)));
+    }
+
+    #[test]
+    fn a_row_without_a_known_shift_puts_what_it_may_mean_in_doubt() {
+        let (mut pdf, mut entries) = start();
+        let more = [5, 6, 7, 11, 12, 13, 14, 15, 20, 21, 40];
+        entries.extend(more.map(|number| put(&mut pdf, number, number)));
+        let oldest = put_table(&mut pdf, &entries, "");
+        let old = |number: usize| entries.iter().find(|(n, _)| *n == number).unwrap().1;
+        let [six, seven] = [6, 7].map(|number| put(&mut pdf, number, number * 10).1);
+        let shifted = [Some(six), Some(seven)];
+        let check = |name: &str,
+                     mut pdf: Vec<u8>,
+                     rows: &[(usize, &[Option<usize>])],
+                     newer: Option<usize>,
+                     expected: &[(u32, Found)]| {
+            let rows = [&[(5, &shifted[..])], rows].concat();
+            let mut newest = put_rows(&mut pdf, &rows, 1, &format!("/Prev {oldest}"));
+            if let Some(number) = newer {
+                let row = [(number, old(number))];
+                newest = put_table(&mut pdf, &row, &format!("/Prev {newest}"));
+            }
+            let xref = opened(pdf, newest);
+            assert_finds(&xref, expected, name);
+            let places = xref.object_places().unwrap();
+            for (number, found) in expected {
+                if let Found::Row(place) | Found::Scanned { place, .. } = found {
+                    assert!(places.contains(&(id(*number), *place)), "{name}, {number}");
+                }
+            }
+        };
+
+        let free = &[None][..];
+        let around = [
+            (11, row(old(11))),
+            (12, doubted(old(12))),
+            (13, doubted(old(13))),
+            (14, row(old(14))),
+        ];
+        check("free", pdf.clone(), &[(12, free)], None, &around);
+
+        let past = &[Some(old(12) + 3), None];
+        let expected = [
+            (12, doubted(old(12))),
+            (13, doubted(old(13))),
+            (14, doubted(old(14))),
+            (15, row(old(15))),
+        ];
+        check("past a header", pdf.clone(), &[(12, past)], None, &expected);
+
+        let expected = [1, 4, 11, 12, 40].map(|number| (number as u32, row(old(number))));
+        check(
+            "the head of the list",
+            pdf.clone(),
+            &[(0, free)],
+            None,
+            &expected,
+        );
+
+        let mut with_twenty = pdf.clone();
+        let (_, twenty) = put(&mut with_twenty, 20, 200);
+        let expected = [
+            (20, doubted(twenty)),
+            (21, doubted(old(21))),
+            (4, row(old(4))),
+        ];
+        let rows = &[Some(old(4))];
+        check(
+            "at another object",
+            with_twenty,
+            &[(20, rows)],
+            None,
+            &expected,
+        );
+
+        let mut with_thirteen = pdf.clone();
+        let (_, thirteen) = put(&mut with_thirteen, 13, 130);
+        let expected = [(12, doubted(old(12))), (13, row(thirteen))];
+        for rows in [
+            [(12, free), (13, &[Some(thirteen)])],
+            [(13, &[Some(thirteen)]), (12, free)],
+        ] {
+            let pdf = with_thirteen.clone();
+            check("beside a right row", pdf, &rows, None, &expected);
+        }
+
+        let expected = [(12, doubted(old(12))), (13, row(old(13)))];
+        let rows = [(12, free)];
+        check(
+            "under a newer section",
+            pdf.clone(),
+            &rows,
+            Some(13),
+            &expected,
+        );
+
+        let mut without_pattern = pdf.clone();
+        let rows: Vec<_> = (0..9)
+            .map(|index| {
+                let (_, at) = put(&mut without_pattern, 60 + 2 * index, index);
+                (50 + index, [Some(at)])
+            })
+            .collect();
+        let rows = rows.iter().map(|(number, row)| (*number, &row[..]));
+        let rows: Vec<_> = rows.chain([(12, free)]).collect();
+        let expected = [(12, doubted(old(12))), (40, doubted(old(40)))];
+        check("nine shifts", without_pattern, &rows, None, &expected);
     }
 
     #[test]
