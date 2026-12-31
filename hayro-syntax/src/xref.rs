@@ -475,6 +475,93 @@ fn walk(data: &[u8], found: &[(ObjectIdentifier, usize)]) -> Vec<Copy> {
     copies
 }
 
+#[derive(Debug, Clone)]
+struct Trailer<'a> {
+    offset: usize,
+    dict: Dict<'a>,
+}
+
+fn plain_dict<'a>(data: &'a [u8], copies: &[Copy], id: ObjectIdentifier) -> Option<Dict<'a>> {
+    let copy = copies
+        .iter()
+        .rev()
+        .find(|copy| copy.readable && copy.packed.is_none() && copy.id == id)?;
+    let mut reader = Reader::new(&data[copy.offset..]);
+    reader
+        .read_with_context::<IndirectObject<Dict<'_>>>(&ReaderContext::dummy())
+        .map(|object| object.get())
+}
+
+/// The trailers and cross-reference stream dictionaries outside what read.
+fn trailers<'a>(data: &'a [u8], copies: &[Copy]) -> Vec<Trailer<'a>> {
+    let mut found = vec![];
+    let mut pos = 0;
+    while let Some(at) = find_needle(&data[pos..], b"trailer") {
+        let at = pos + at;
+        pos = at + 1;
+        let inside = copies
+            .iter()
+            .any(|copy| copy.readable && copy.offset <= at && at < copy.past);
+        if inside {
+            continue;
+        }
+        let mut reader = Reader::new(&data[at + b"trailer".len()..]);
+        reader.skip_white_spaces_and_comments();
+        if let Some(dict) = reader.read_with_context::<Dict<'_>>(&ReaderContext::dummy()) {
+            found.push(Trailer { offset: at, dict });
+        }
+    }
+    for copy in copies.iter().filter(|copy| copy.readable && copy.packed.is_none()) {
+        let mut reader = Reader::new(&data[copy.offset..]);
+        if let Some(stream) = reader
+            .read_with_context::<IndirectObject<Stream<'_>>>(&ReaderContext::dummy())
+            .map(|object| object.get())
+            && stream.dict().get::<Name<'_>>(TYPE).as_deref() == Some(b"XRef")
+        {
+            found.push(Trailer {
+                offset: copy.offset,
+                dict: stream.dict().clone(),
+            });
+        }
+    }
+    found.sort_by_key(|trailer| trailer.offset);
+    found
+}
+
+fn decryptor_from(
+    encrypt: &Dict<'_>,
+    trailer: &Dict<'_>,
+    password: &[u8],
+) -> Result<Option<Decryptor>, DecryptionError> {
+    let id = trailer
+        .get::<Array<'_>>(ID)
+        .and_then(|a| a.flex_iter().next::<object::String<'_>>())
+        .map(|id| id.to_vec())
+        .unwrap_or_default();
+    Decryptor::new(encrypt, &id, password).map(Some)
+}
+
+/// The decryptor a trailer asks for, resolving its encryption dictionary among the plain copies.
+fn decryptor_for(
+    trailer: &Trailer<'_>,
+    data: &[u8],
+    copies: &[Copy],
+    password: &[u8],
+) -> Result<Option<Decryptor>, DecryptionError> {
+    let encrypt = match trailer.dict.get_raw::<Dict<'_>>(ENCRYPT) {
+        None => return Ok(None),
+        Some(MaybeRef::NotRef(dict)) => dict,
+        Some(MaybeRef::Ref(reference)) => {
+            let id = ObjectIdentifier::new(reference.obj_number, reference.gen_number);
+            match plain_dict(data, copies, id) {
+                Some(dict) => dict,
+                None => return Ok(None),
+            }
+        }
+    };
+    decryptor_from(&encrypt, &trailer.dict, password)
+}
+
 const DUMMY_XREF: XRef = XRef(Inner::Dummy);
 
 /// An xref table.
@@ -1662,15 +1749,7 @@ fn get_decryptor(trailer_dict: &Dict<'_>, password: &[u8]) -> Result<Option<Decr
         return Ok(None);
     };
 
-    let id = trailer_dict
-        .get::<Array<'_>>(ID)
-        .and_then(|a| a.flex_iter().next::<object::String<'_>>())
-        .map(|id| id.to_vec())
-        .unwrap_or_default();
-
-    Decryptor::new(&encryption_dict, &id, password)
-        .map(Some)
-        .map_err(XRefError::Encryption)
+    decryptor_from(&encryption_dict, trailer_dict, password).map_err(XRefError::Encryption)
 }
 
 pub(crate) struct ObjectStream {
@@ -2425,6 +2504,22 @@ mod tests {
                 (10, true),
             ]
         );
+    }
+
+    #[test]
+    fn a_scan_makes_the_decryptor_before_the_root() {
+        let data = std::fs::read("../tests/pdfs/custom/catalog-in-objstm-aes.pdf").unwrap();
+        let copies = walk(&data, &candidates(&data));
+        let found = trailers(&data, &copies);
+        let newest = found.last().unwrap();
+        assert!(newest.dict.contains_key(ENCRYPT));
+        assert!(decryptor_for(newest, &data, &copies, b"").unwrap().is_some());
+
+        let plain = format!("{SCAN_HEAD}trailer\n<< /Size 99 /Root 1 0 R >>\n").into_bytes();
+        let copies = walk(&plain, &candidates(&plain));
+        let found = trailers(&plain, &copies);
+        assert_eq!(found.len(), 1);
+        assert!(decryptor_for(&found[0], &plain, &copies, b"").unwrap().is_none());
     }
 
     #[test]
