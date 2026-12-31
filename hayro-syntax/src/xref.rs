@@ -269,14 +269,8 @@ fn read_plain(
     if headers.contains(&(offset + head.offset)) {
         return None;
     }
-    match head.peek_byte() {
-        Some(b)
-            if b.is_ascii_digit()
-                || matches!(
-                    b,
-                    b'-' | b'+' | b'.' | b'/' | b'<' | b'[' | b'(' | b't' | b'f' | b'n'
-                ) => {}
-        _ => return None,
+    if !value_starts(&data[offset + head.offset..]) {
+        return None;
     }
     let object = reader.read_with_context::<IndirectObject<Object<'_>>>(&ctx)?;
     if object.id() != &id {
@@ -782,6 +776,18 @@ fn unpack_pass(
     }
 }
 
+fn merge_packed(newest: &mut FxHashMap<ObjectIdentifier, Copy>, packed: &[Copy], from: usize) {
+    for copy in &packed[from..] {
+        if copy.readable
+            && newest
+                .get(&copy.id)
+                .is_none_or(|current| copy.offset >= current.offset)
+        {
+            newest.insert(copy.id, *copy);
+        }
+    }
+}
+
 /// Every copy in a file, and what reads of it, as a pure function of the file.
 struct Scan<'a> {
     copies: Vec<Copy>,
@@ -804,6 +810,10 @@ impl<'a> Scan<'a> {
         let mut chosen: Option<Trailer<'a>> = None;
         let mut fallback_trailer: Option<Trailer<'a>> = None;
 
+        let mut newest_readable: FxHashMap<ObjectIdentifier, Copy> = FxHashMap::default();
+        for copy in plain.iter().filter(|copy| copy.readable) {
+            newest_readable.insert(copy.id, *copy);
+        }
         if !encrypted {
             unpack_pass(
                 bytes,
@@ -815,6 +825,7 @@ impl<'a> Scan<'a> {
                 &mut packed,
                 &mut streams,
             );
+            merge_packed(&mut newest_readable, &packed, 0);
         }
 
         let ordered: Vec<&Trailer<'_>> = found
@@ -836,6 +847,7 @@ impl<'a> Scan<'a> {
             if fallback_trailer.is_none() {
                 fallback_trailer = Some(trailer.clone());
             }
+            let packed_before = packed.len();
             unpack_pass(
                 bytes,
                 data,
@@ -846,20 +858,14 @@ impl<'a> Scan<'a> {
                 &mut packed,
                 &mut streams,
             );
-            let mut copies = plain.clone();
-            copies.extend(packed.iter().copied());
-            copies.sort_by_key(|copy| copy.offset);
+            merge_packed(&mut newest_readable, &packed, packed_before);
             let root_ok = match trailer.dict.get_raw::<Dict<'_>>(ROOT) {
                 Some(MaybeRef::NotRef(dict)) => dict.contains_key(PAGES),
                 Some(MaybeRef::Ref(reference)) => {
                     let id = ObjectIdentifier::new(reference.obj_number, reference.gen_number);
-                    copies
-                        .iter()
-                        .rev()
-                        .find(|copy| copy.readable && copy.id == id)
-                        .is_some_and(|copy| {
-                            copy_dict_is(bytes, copy, &streams, |dict| dict.contains_key(PAGES))
-                        })
+                    newest_readable.get(&id).is_some_and(|copy| {
+                        copy_dict_is(bytes, copy, &streams, |dict| dict.contains_key(PAGES))
+                    })
                 }
                 None => false,
             };
