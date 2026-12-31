@@ -3106,7 +3106,7 @@ mod tests {
         // Without the table, only what the file itself shows.
         let data = pdf.clone().into_bytes().into();
         let (map, _) = fallback_xref_map(&data, b"").unwrap();
-        assert!(map.lost.into_keys().eq([id(5), id(7)]));
+        assert!(map.lost.into_keys().eq([id(5), id(6), id(7)]));
     }
 
     #[test]
