@@ -356,6 +356,125 @@ fn candidates(data: &[u8]) -> Vec<(ObjectIdentifier, usize)> {
     found
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Copy {
+    id: ObjectIdentifier,
+    offset: usize,
+    past: usize,
+    readable: bool,
+    packed: Option<u32>,
+}
+
+/// How far the object at `offset` reads, if it reads.
+fn read_plain(
+    data: &[u8],
+    offset: usize,
+    id: ObjectIdentifier,
+    all: &[(ObjectIdentifier, usize)],
+) -> Option<usize> {
+    let ctx = ReaderContext::dummy();
+    let mut reader = Reader::new(&data[offset..]);
+    let object = reader.read_with_context::<IndirectObject<Object<'_>>>(&ctx)?;
+    if object.id() != &id {
+        return None;
+    }
+    match object.get() {
+        Object::Stream(stream) => stream_object_end(data, offset, &stream, all),
+        _ => Some(offset + reader.offset),
+    }
+}
+
+fn stream_length(
+    dict: &Dict<'_>,
+    data: &[u8],
+    all: &[(ObjectIdentifier, usize)],
+) -> Option<usize> {
+    let reference = dict.get_ref(LENGTH)?;
+    let id = ObjectIdentifier::new(reference.obj_number, reference.gen_number);
+    let (_, at) = all.iter().rev().find(|(candidate, _)| *candidate == id)?;
+    let mut reader = Reader::new(&data[*at..]);
+    reader
+        .read_with_context::<IndirectObject<usize>>(&ReaderContext::dummy())
+        .map(|object| object.get())
+}
+
+fn stream_object_end(
+    data: &[u8],
+    offset: usize,
+    stream: &Stream<'_>,
+    all: &[(ObjectIdentifier, usize)],
+) -> Option<usize> {
+    let mut reader = Reader::new(&data[offset..]);
+    reader.read_without_context::<ObjectIdentifier>()?;
+    reader.skip_white_spaces_and_comments();
+    let value = offset + reader.offset;
+    let mut reader = Reader::new(&data[value..]);
+    reader.read_with_context::<Dict<'_>>(&ReaderContext::dummy())?;
+    reader.skip_white_spaces_and_comments();
+    reader.forward_tag(b"stream")?;
+    while matches!(reader.peek_byte(), Some(b' ' | b'\t')) {
+        reader.read_byte();
+    }
+    if reader.forward_tag(b"\r\n").is_none()
+        && reader.forward_tag(b"\n").is_none()
+        && reader.forward_tag(b"\r").is_none()
+    {
+        return None;
+    }
+    let start = value + reader.offset;
+    let length = stream_length(stream.dict(), data, all)
+        .or_else(|| stream.dict().get::<usize>(LENGTH));
+    if let Some(length) = length {
+        let mut at = start + length;
+        while data.get(at).is_some_and(|b| is_white_space_character(*b)) {
+            at += 1;
+        }
+        if data[at..].starts_with(b"endstream") {
+            return Some(at + b"endstream".len());
+        }
+    }
+    let at = find_needle(&data[start..], b"endstream")?;
+    Some(start + at + b"endstream".len())
+}
+
+/// Every copy in file order, with the ones inside a readable object dropped.
+fn walk(data: &[u8], found: &[(ObjectIdentifier, usize)]) -> Vec<Copy> {
+    let mut copies = vec![];
+    let mut owned = 0;
+    for &(id, offset) in found {
+        if offset < owned {
+            continue;
+        }
+        match read_plain(data, offset, id, found) {
+            Some(mut past) => {
+                let mut at = past;
+                while data.get(at).is_some_and(|b| is_white_space_character(*b)) {
+                    at += 1;
+                }
+                if data[at..].starts_with(b"endobj") {
+                    past = at + b"endobj".len();
+                }
+                owned = past;
+                copies.push(Copy {
+                    id,
+                    offset,
+                    past,
+                    readable: true,
+                    packed: None,
+                });
+            }
+            None => copies.push(Copy {
+                id,
+                offset,
+                past: offset,
+                readable: false,
+                packed: None,
+            }),
+        }
+    }
+    copies
+}
+
 const DUMMY_XREF: XRef = XRef(Inner::Dummy);
 
 /// An xref table.
@@ -2268,6 +2387,44 @@ mod tests {
             .map(|(id, _)| id.obj_number)
             .collect();
         assert_eq!(found, [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_walk_drops_the_headers_inside_what_read() {
+        let direct = "\n5 0 obj\n67\n";
+        let indirect = "\n5 0 obj\n68\n";
+        let objects = format!(
+            "{SCAN_HEAD}4 0 obj\n(x\n5 0 obj\n66\n)\nendobj\n\
+             6 0 obj\n<< /Length {} >>\nstream{direct}endstream\nendobj\n\
+             7 0 obj\n<< /Length 8 0 R >>\nstream{indirect}endstream\nendobj\n\
+             8 0 obj\n{}\nendobj\n\
+             9 0 obj\n<< /Length 3 >>\nstream\n5 0 obj\n69\nendstream\nendobj\n\
+             5 0 obj\n55\nendobj\n4 0 obj\n(abc\n10 0 obj\n70\nendobj\n",
+            direct.len(),
+            indirect.len()
+        );
+        let data = objects.as_bytes();
+        let copies = walk(data, &candidates(data));
+        let kept: Vec<_> = copies
+            .iter()
+            .map(|copy| (copy.id.obj_number, copy.readable))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (1, true),
+                (2, true),
+                (3, true),
+                (4, true),
+                (6, true),
+                (7, true),
+                (8, true),
+                (9, true),
+                (5, true),
+                (4, false),
+                (10, true),
+            ]
+        );
     }
 
     #[test]
