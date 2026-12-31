@@ -231,12 +231,16 @@ fn stream_object_end(
     let start = value + reader.offset;
     let length =
         stream_length(stream.dict(), data, all).or_else(|| stream.dict().get::<usize>(LENGTH));
-    if let Some(length) = length {
-        let mut at = start + length;
+    if let Some(length) = length
+        && let Some(mut at) = start.checked_add(length)
+    {
         while data.get(at).is_some_and(|b| is_white_space_character(*b)) {
             at += 1;
         }
-        if data[at..].starts_with(b"endstream") {
+        if data
+            .get(at..)
+            .is_some_and(|tail| tail.starts_with(b"endstream"))
+        {
             return Some(at + b"endstream".len());
         }
     }
@@ -2752,6 +2756,15 @@ mod tests {
             .get::<object::String<'_>>(ObjectIdentifier::new(4, 0))
             .unwrap();
         assert!(quoted.as_bytes().windows(7).any(|w| w == b"5 0 obj"));
+    }
+
+    #[test]
+    fn a_scan_survives_a_stream_whose_length_runs_past_the_file() {
+        let pdf = scanned(&format!(
+            "{SCAN_HEAD}4 0 obj\n<< /Length 999999999 >>\nstream\n5 0 obj\n41\nendstream\n\
+             endobj\n5 0 obj\n55\nendobj\n"
+        ));
+        assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(5, 0)), Some(55));
     }
 
     #[test]
