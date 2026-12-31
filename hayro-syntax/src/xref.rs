@@ -1084,21 +1084,6 @@ impl XRef {
             return None;
         };
         let (table, data) = (&repr.table, repr.data.get().as_ref());
-        let mut numbers = FxHashMap::default();
-        let mut place = |entry| match entry {
-            EntryType::StreamCopy(offset, index) => {
-                let stream = numbers
-                    .entry(offset)
-                    .or_insert_with(|| self.number_of_stream(offset));
-                stream.map_or(ObjectPlace::Replaced, |stream| ObjectPlace::Packed {
-                    stream,
-                    index,
-                })
-            }
-            EntryType::ObjStream(stream, index) => ObjectPlace::Packed { stream, index },
-            EntryType::Normal(offset) => ObjectPlace::Offset(offset),
-        };
-
         let meant = table.meant_by_any(data);
         let rows = meant.map_or(&table.rows, |meant| &meant.rows);
         let mut places = vec![];
@@ -1113,7 +1098,7 @@ impl XRef {
                     }),
                 };
                 if leads_there {
-                    places.push((*id, place(*entry)));
+                    places.push((*id, self.place(*entry)));
                     continue;
                 }
                 let (found, _) = self.look::<Null>(*id, &ctx);
@@ -1122,7 +1107,7 @@ impl XRef {
                     _ => None,
                 };
                 if let Some(entry) = newest.or(found.place()) {
-                    places.push((*id, place(entry)));
+                    places.push((*id, self.place(entry)));
                 }
             }
         }
@@ -1136,7 +1121,7 @@ impl XRef {
                     rows.contains_key(&id) || !meant.is_in_doubt(id.obj_number)
                 });
                 if !is_listed && let Some(newest) = copies.newest(id) {
-                    places.push((id, place(newest)));
+                    places.push((id, self.place(newest)));
                 }
             }
         }
@@ -1177,14 +1162,7 @@ impl XRef {
     }
 
     fn placed(&self, found: Found<EntryType>) -> Found {
-        let place = |entry| match entry {
-            EntryType::Normal(offset) => ObjectPlace::Offset(offset),
-            EntryType::ObjStream(stream, index) => ObjectPlace::Packed { stream, index },
-            EntryType::StreamCopy(offset, index) => match self.number_of_stream(offset) {
-                Some(stream) => ObjectPlace::Packed { stream, index },
-                None => ObjectPlace::Replaced,
-            },
-        };
+        let place = |entry| self.place(entry);
         match found {
             Found::Row(entry) => Found::Row(place(entry)),
             Found::Misnumbered(entry) => Found::Misnumbered(place(entry)),
@@ -1200,14 +1178,18 @@ impl XRef {
         }
     }
 
-    /// The number of the object stream at `offset`, unless another copy has it.
-    fn number_of_stream(&self, offset: usize) -> Option<u32> {
-        let Inner::Some(repr) = &self.0 else {
-            return None;
-        };
-        let id = header_at(repr.data.get().as_ref(), offset).filter(|id| id.gen_number == 0)?;
-        let (found, _) = self.look::<Stream<'_>>(id, &ReaderContext::new(self, false));
-        (found.place() == Some(EntryType::Normal(offset))).then_some(id.obj_number)
+    fn place(&self, entry: EntryType) -> ObjectPlace {
+        match entry {
+            EntryType::Normal(offset) => ObjectPlace::Offset(offset),
+            EntryType::ObjStream(stream, index) => ObjectPlace::Packed { stream, index },
+            EntryType::StreamCopy(offset, index) => {
+                let stream = self.object_stream(ObjectStreamKey::Offset(offset));
+                match stream.and_then(|stream| stream.number) {
+                    Some(stream) => ObjectPlace::Packed { stream, index },
+                    None => ObjectPlace::Replaced,
+                }
+            }
+        }
     }
 
     /// The object is `None` if it can't be read, or is of another type.
@@ -1444,7 +1426,7 @@ impl XRef {
         };
         repr.data.object_stream(key, || {
             let ctx = ReaderContext::of_object_stream(self);
-            let (stream, newer_unread) = match key {
+            let (stream, number, newer_unread) = match key {
                 ObjectStreamKey::Number(number) => {
                     let id = ObjectIdentifier::new(number, 0);
                     let (found, stream) = self.look::<Stream<'_>>(id, &ctx);
@@ -1455,7 +1437,7 @@ impl XRef {
                             ..
                         }
                     );
-                    (stream?, is_older)
+                    (stream?, Some(number), is_older)
                 }
                 ObjectStreamKey::Offset(offset) => {
                     let id = header_at(repr.data.get().as_ref(), offset)?;
@@ -1463,10 +1445,14 @@ impl XRef {
                     let mut newer = copies.of(id).rev().take_while(|copy| copy.offset > offset);
                     let newer_unread =
                         copies.is_swallowed_after(id, offset) || newer.any(|copy| !copy.readable);
-                    (self.read_plain(offset, &ctx)?, newer_unread)
+                    let is_led_to =
+                        self.look::<Null>(id, &ctx).0.place() == Some(EntryType::Normal(offset));
+                    let number = (is_led_to && id.gen_number == 0).then_some(id.obj_number);
+                    (self.read_plain(offset, &ctx)?, number, newer_unread)
                 }
             };
             Some(ObjectStream {
+                number,
                 newer_unread,
                 ..ObjectStream::new(&stream)?
             })
@@ -2417,6 +2403,8 @@ fn get_decryptor(trailer_dict: &Dict<'_>, password: &[u8]) -> Result<Option<Decr
 
 pub(crate) struct ObjectStream {
     data: Vec<u8>,
+    /// `None` for a copy whose number leads to another.
+    number: Option<u32>,
     /// Whether a newer copy of the stream can't be read.
     newer_unread: bool,
     /// `None` if the list of members cannot be read.
@@ -2430,6 +2418,7 @@ impl ObjectStream {
 
         Some(Self {
             data,
+            number: None,
             newer_unread: false,
             members,
         })
@@ -4355,6 +4344,49 @@ mod tests {
             assert_eq!(xref.find(id(4)), copy_at(four));
             assert!(!xref.is_rebuilt() && !xref.is_sound());
         }
+    }
+
+    #[test]
+    fn a_wrong_row_changes_the_place_of_its_own_object_only() {
+        let (mut pdf, _) = start();
+        let packed = |first| members(&[(7, first), (8, "80")]);
+        let mut rows = [
+            put(&mut pdf, 3, "[1]"),
+            put(&mut pdf, 5, packed("70")),
+            put(&mut pdf, 6, 60),
+        ];
+        // Copies that no table lists.
+        put(&mut pdf, 3, "[2]");
+        put(&mut pdf, 5, packed("71"));
+        let six = rows[2].1;
+        rows[2].1 += 1;
+        let mut entries: Vec<_> = rows
+            .iter()
+            .map(|(number, at)| (*number as u32, EntryType::Normal(*at)))
+            .collect();
+        entries.extend([1, 2].map(|number| {
+            let at = pdf_find(&pdf, &format!("{number} 0 obj"));
+            (number, EntryType::Normal(at))
+        }));
+        entries.extend([(7, 0), (8, 1)].map(|(n, index)| (n, EntryType::ObjStream(5, index))));
+        let xref = with_rows(pdf, entries);
+
+        assert_eq!(xref.find(id(6)), copy_at(six));
+        let packed = |index| ObjectPlace::Packed { stream: 5, index };
+        let places = xref.object_places().unwrap();
+        for (number, place) in [
+            (3, ObjectPlace::Offset(rows[0].1)),
+            (5, ObjectPlace::Offset(rows[1].1)),
+            (6, ObjectPlace::Offset(six)),
+            (7, packed(0)),
+            (8, packed(1)),
+        ] {
+            if number != 6 {
+                assert_eq!(xref.find(id(number)), Found::Row(place), "{number}");
+            }
+            assert!(places.contains(&(id(number), place)), "{number}");
+        }
+        assert_eq!(numbers(&xref, [6, 7, 8]), [Some(60), Some(70), Some(80)]);
     }
 
     #[test]
