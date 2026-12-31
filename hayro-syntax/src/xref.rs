@@ -20,7 +20,7 @@ use crate::object::{Object, ObjectLike};
 use crate::pdf::PdfVersion;
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt};
-use crate::sync::{Arc, FxHashMap, Mutex, MutexExt, OnceLock};
+use crate::sync::{Arc, FxHashMap, FxHashSet, Mutex, MutexExt, OnceLock};
 use crate::trivia::is_white_space_character;
 use crate::util::{find_needle, findr_needle};
 use crate::{PdfData, object};
@@ -102,10 +102,24 @@ fn header_before(before: &[u8]) -> Option<(ObjectIdentifier, usize)> {
     if from + num_from > 0 && before[from + num_from - 1].is_ascii_digit() {
         return None;
     }
+    if from + num_from > 0 && before[from + num_from - 1].is_ascii_alphabetic() {
+        let upto = &before[..from + num_from];
+        if !upto.ends_with(b"endobj") && !upto.ends_with(b"endstream") && !upto.ends_with(b"%%EOF")
+        {
+            return None;
+        }
+    }
     let text = |range: Range<usize>| core::str::from_utf8(&window[range]).ok();
     let generation: i32 = text(gen_from..gen_to)?.parse().ok()?;
     let number: u32 = text(num_from..num_to)?.parse().ok()?;
     Some((ObjectIdentifier::new(number, generation), from + num_from))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Header {
+    id: ObjectIdentifier,
+    offset: usize,
+    is_plain: bool,
 }
 
 fn at_line_start(before: &[u8]) -> bool {
@@ -137,18 +151,43 @@ fn value_starts(after: &[u8]) -> bool {
     }
 }
 
-/// Every header the file shows, in file order.
-fn candidates(data: &[u8]) -> Vec<(ObjectIdentifier, usize)> {
+/// Every header outside a comment, in file order, with the plain ones marked.
+fn candidates(data: &[u8]) -> Vec<Header> {
     let mut found = vec![];
     let mut pos = 0;
+    let mut scanned = 0;
+    let mut in_comment = false;
     while let Some(at) = find_needle(&data[pos..], b"obj") {
         let at = pos + at;
         pos = at + 1;
-        if let Some((id, start)) = header_before(&data[..at])
-            && at_line_start(&data[..start])
-            && value_starts(&data[at + 3..])
-        {
-            found.push((id, start));
+        let mut i = scanned;
+        while i < at {
+            match data[i] {
+                b'%' if data[i..].starts_with(b"%%EOF") => {
+                    in_comment = false;
+                    i += 1;
+                }
+                b'%' => in_comment = true,
+                b'\n' | b'\r' => in_comment = false,
+                _ => {
+                    if data[i..].starts_with(b"endobj") {
+                        in_comment = false;
+                    }
+                }
+            }
+            i += 1;
+        }
+        scanned = at;
+        if in_comment {
+            continue;
+        }
+        if let Some((id, start)) = header_before(&data[..at]) {
+            let is_plain = at_line_start(&data[..start]) && value_starts(&data[at + 3..]);
+            found.push(Header {
+                id,
+                offset: start,
+                is_plain,
+            });
         }
     }
     found
@@ -177,24 +216,44 @@ fn read_plain(
     data: &[u8],
     offset: usize,
     id: ObjectIdentifier,
-    all: &[(ObjectIdentifier, usize)],
+    last: &FxHashMap<ObjectIdentifier, usize>,
+    headers: &FxHashSet<usize>,
 ) -> Option<usize> {
     let ctx = ReaderContext::dummy();
     let mut reader = Reader::new(&data[offset..]);
+    let mut head = reader.clone();
+    head.read_without_context::<ObjectIdentifier>()?;
+    head.skip_white_spaces_and_comments();
+    if headers.contains(&(offset + head.offset)) {
+        return None;
+    }
+    match head.peek_byte() {
+        Some(b)
+            if b.is_ascii_digit()
+                || matches!(
+                    b,
+                    b'-' | b'+' | b'.' | b'/' | b'<' | b'[' | b'(' | b't' | b'f' | b'n'
+                ) => {}
+        _ => return None,
+    }
     let object = reader.read_with_context::<IndirectObject<Object<'_>>>(&ctx)?;
     if object.id() != &id {
         return None;
     }
     match object.get() {
-        Object::Stream(stream) => stream_object_end(data, offset, &stream, all),
+        Object::Stream(stream) => stream_object_end(data, offset, &stream, last),
         _ => Some(offset + reader.offset),
     }
 }
 
-fn stream_length(dict: &Dict<'_>, data: &[u8], all: &[(ObjectIdentifier, usize)]) -> Option<usize> {
+fn stream_length(
+    dict: &Dict<'_>,
+    data: &[u8],
+    last: &FxHashMap<ObjectIdentifier, usize>,
+) -> Option<usize> {
     let reference = dict.get_ref(LENGTH)?;
     let id = ObjectIdentifier::new(reference.obj_number, reference.gen_number);
-    let (_, at) = all.iter().rev().find(|(candidate, _)| *candidate == id)?;
+    let at = last.get(&id)?;
     let mut reader = Reader::new(&data[*at..]);
     reader
         .read_with_context::<IndirectObject<usize>>(&ReaderContext::dummy())
@@ -205,7 +264,7 @@ fn stream_object_end(
     data: &[u8],
     offset: usize,
     stream: &Stream<'_>,
-    all: &[(ObjectIdentifier, usize)],
+    last: &FxHashMap<ObjectIdentifier, usize>,
 ) -> Option<usize> {
     let mut reader = Reader::new(&data[offset..]);
     reader.read_without_context::<ObjectIdentifier>()?;
@@ -226,7 +285,7 @@ fn stream_object_end(
     }
     let start = value + reader.offset;
     let length =
-        stream_length(stream.dict(), data, all).or_else(|| stream.dict().get::<usize>(LENGTH));
+        stream_length(stream.dict(), data, last).or_else(|| stream.dict().get::<usize>(LENGTH));
     if let Some(length) = length
         && let Some(mut at) = start.checked_add(length)
     {
@@ -245,14 +304,21 @@ fn stream_object_end(
 }
 
 /// Every copy in file order, with the ones inside a readable object dropped.
-fn walk(data: &[u8], found: &[(ObjectIdentifier, usize)]) -> Vec<Copy> {
+fn walk(data: &[u8], found: &[Header]) -> Vec<Copy> {
+    let mut last: FxHashMap<ObjectIdentifier, usize> = FxHashMap::default();
+    let mut headers: FxHashSet<usize> = FxHashSet::default();
+    for header in found {
+        last.insert(header.id, header.offset);
+        headers.insert(header.offset);
+    }
     let mut copies = vec![];
     let mut owned = 0;
-    for &(id, offset) in found {
+    for header in found {
+        let (id, offset) = (header.id, header.offset);
         if offset < owned {
             continue;
         }
-        match read_plain(data, offset, id, found) {
+        match read_plain(data, offset, id, &last, &headers) {
             Some(mut past) => {
                 let mut at = past;
                 while data.get(at).is_some_and(|b| is_white_space_character(*b)) {
@@ -282,18 +348,25 @@ fn walk(data: &[u8], found: &[(ObjectIdentifier, usize)]) -> Vec<Copy> {
     copies
 }
 
+fn newest_plain(copies: &[Copy]) -> FxHashMap<ObjectIdentifier, usize> {
+    let mut newest: FxHashMap<ObjectIdentifier, usize> = FxHashMap::default();
+    for copy in copies
+        .iter()
+        .filter(|copy| copy.readable && copy.packed.is_none())
+    {
+        newest.insert(copy.id, copy.offset);
+    }
+    newest
+}
+
 /// The headers that a walk dropped though they are in no stream: an unclosed string may have run over
 /// their objects.
-fn swallowed(
-    data: &[u8],
-    found: &[(ObjectIdentifier, usize)],
-    walked: &[Copy],
-) -> Vec<(ObjectIdentifier, usize)> {
+fn swallowed(data: &[u8], found: &[Header], walked: &[Copy]) -> Vec<(ObjectIdentifier, usize)> {
     let mut swallowed = vec![];
     let mut walked = walked.iter().peekable();
     let mut owner = None;
     let mut text = 0;
-    for &(id, offset) in found {
+    for &Header { id, offset, .. } in found {
         if let Some(copy) = walked.next_if(|copy| copy.offset == offset) {
             owner = Some(copy);
             continue;
@@ -317,38 +390,48 @@ fn swallowed(
     swallowed
 }
 
+fn plain_dict<'a>(
+    data: &'a [u8],
+    newest: &FxHashMap<ObjectIdentifier, usize>,
+    id: ObjectIdentifier,
+) -> Option<Dict<'a>> {
+    let offset = *newest.get(&id)?;
+    let mut reader = Reader::new(&data[offset..]);
+    reader
+        .read_with_context::<IndirectObject<Dict<'_>>>(&ReaderContext::dummy())
+        .map(|object| object.get())
+}
+
+fn in_readable(copies: &[Copy], at: usize) -> bool {
+    copies
+        .partition_point(|copy| copy.offset <= at)
+        .checked_sub(1)
+        .is_some_and(|index| {
+            let copy = &copies[index];
+            copy.readable && at < copy.past
+        })
+}
+
 #[derive(Debug, Clone)]
 struct Trailer<'a> {
     offset: usize,
     dict: Dict<'a>,
 }
 
-fn plain_dict<'a>(data: &'a [u8], copies: &[Copy], id: ObjectIdentifier) -> Option<Dict<'a>> {
-    let copy = copies
-        .iter()
-        .rev()
-        .find(|copy| copy.readable && copy.packed.is_none() && copy.id == id)?;
-    let mut reader = Reader::new(&data[copy.offset..]);
-    reader
-        .read_with_context::<IndirectObject<Dict<'_>>>(&ReaderContext::dummy())
-        .map(|object| object.get())
-}
-
 /// The trailers and cross-reference stream dictionaries outside what read.
 fn trailers<'a>(data: &'a [u8], copies: &[Copy]) -> Vec<Trailer<'a>> {
     let mut found = vec![];
+    let mut dict_starts = BTreeSet::new();
     let mut pos = 0;
     while let Some(at) = find_needle(&data[pos..], b"trailer") {
         let at = pos + at;
         pos = at + 1;
-        let inside = copies
-            .iter()
-            .any(|copy| copy.readable && copy.offset <= at && at < copy.past);
-        if inside {
+        if in_readable(copies, at) {
             continue;
         }
         let mut reader = Reader::new(&data[at + b"trailer".len()..]);
         reader.skip_white_spaces_and_comments();
+        dict_starts.insert(at + b"trailer".len() + reader.offset());
         if let Some(dict) = reader.read_with_context::<Dict<'_>>(&ReaderContext::dummy()) {
             found.push(Trailer { offset: at, dict });
         }
@@ -367,6 +450,20 @@ fn trailers<'a>(data: &'a [u8], copies: &[Copy]) -> Vec<Trailer<'a>> {
                 offset: copy.offset,
                 dict: stream.dict().clone(),
             });
+        }
+    }
+    let mut pos = 0;
+    while let Some(at) = find_needle(&data[pos..], b"<<") {
+        let at = pos + at;
+        pos = at + 1;
+        if in_readable(copies, at) || dict_starts.contains(&at) {
+            continue;
+        }
+        let mut reader = Reader::new(&data[at..]);
+        if let Some(dict) = reader.read_with_context::<Dict<'_>>(&ReaderContext::dummy())
+            && dict.contains_key(ROOT)
+        {
+            found.push(Trailer { offset: at, dict });
         }
     }
     found.sort_by_key(|trailer| trailer.offset);
@@ -390,7 +487,7 @@ fn decryptor_from(
 fn decryptor_for(
     trailer: &Trailer<'_>,
     data: &[u8],
-    copies: &[Copy],
+    newest: &FxHashMap<ObjectIdentifier, usize>,
     password: &[u8],
 ) -> Result<Option<Decryptor>, DecryptionError> {
     let encrypt = match trailer.dict.get_raw::<Dict<'_>>(ENCRYPT) {
@@ -398,7 +495,7 @@ fn decryptor_for(
         Some(MaybeRef::NotRef(dict)) => dict,
         Some(MaybeRef::Ref(reference)) => {
             let id = ObjectIdentifier::new(reference.obj_number, reference.gen_number);
-            match plain_dict(data, copies, id) {
+            match plain_dict(data, newest, id) {
                 Some(dict) => dict,
                 None => return Ok(None),
             }
@@ -549,6 +646,7 @@ impl<'a> Scan<'a> {
         let plain = walk(bytes, &headers);
         let swallowed = swallowed(bytes, &headers, &plain);
         let found = trailers(bytes, &plain);
+        let newest = newest_plain(&plain);
         let encrypted = found.iter().any(|t| t.dict.contains_key(ENCRYPT));
 
         let mut streams: FxHashMap<usize, ObjectStream> = FxHashMap::default();
@@ -572,7 +670,7 @@ impl<'a> Scan<'a> {
         }
 
         for trailer in found.iter().rev() {
-            let decryptor = match decryptor_for(trailer, bytes, &plain, password) {
+            let decryptor = match decryptor_for(trailer, bytes, &newest, password) {
                 Ok(decryptor) => decryptor,
                 Err(error) => {
                     if first_error.is_none() {
@@ -2995,12 +3093,12 @@ mod tests {
     #[test]
     fn a_scan_finds_every_header_at_a_line_start_or_glued() {
         let data = b"%PDF-1.7\n1 0 obj\n41\nendobj2 0 obj\n42\nendobj\n%%EOF3 0 obj\n43\nendobj\n\
-            x4 0 obj\n44\nendobj\n5 0 obj garbage\nendobj\n";
+            x4 0 obj\n44\nendobj\n5 0 obj endobj\n";
         let found: Vec<_> = candidates(data)
             .iter()
-            .map(|(id, _)| id.obj_number)
+            .map(|header| header.id.obj_number)
             .collect();
-        assert_eq!(found, [1, 2, 3]);
+        assert_eq!(found, [1, 2, 3, 5]);
     }
 
     #[test]
@@ -3049,7 +3147,7 @@ mod tests {
         let newest = found.last().unwrap();
         assert!(newest.dict.contains_key(ENCRYPT));
         assert!(
-            decryptor_for(newest, &data, &copies, b"")
+            decryptor_for(newest, &data, &newest_plain(&copies), b"")
                 .unwrap()
                 .is_some()
         );
@@ -3059,7 +3157,7 @@ mod tests {
         let found = trailers(&plain, &copies);
         assert_eq!(found.len(), 1);
         assert!(
-            decryptor_for(&found[0], &plain, &copies, b"")
+            decryptor_for(&found[0], &plain, &newest_plain(&copies), b"")
                 .unwrap()
                 .is_none()
         );
@@ -3070,7 +3168,8 @@ mod tests {
         let data = std::fs::read("../tests/pdfs/custom/catalog-in-objstm-aes.pdf").unwrap();
         let copies = walk(&data, &candidates(&data));
         let found = trailers(&data, &copies);
-        let decryptor = decryptor_for(found.last().unwrap(), &data, &copies, b"").unwrap();
+        let decryptor =
+            decryptor_for(found.last().unwrap(), &data, &newest_plain(&copies), b"").unwrap();
         let pdf_data = PdfData::from(data.clone());
         let prelim = plain_xref(&pdf_data, &copies, &decryptor);
         let ctx = ReaderContext::new(&prelim, false);
@@ -3275,6 +3374,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_scan_loses_an_object_without_a_value() {
+        for (name, damaged) in [
+            ("garbage", "4 0 obj ]\nendobj\n"),
+            ("empty", "4 0 obj endobj\n"),
+        ] {
+            let pdf = scanned(&format!("{SCAN_HEAD}{damaged}"));
+            let at = ObjectPlace::Offset(pdf_find(pdf.data().as_ref(), "4 0 obj"));
+            assert_eq!(pdf.xref().find(id(4)), Found::Lost(Some(at)), "{name}");
+
+            let pdf = scanned(&format!("{SCAN_HEAD}4 0 obj\n41\nendobj\n{damaged}"));
+            assert_eq!(pdf.xref().get::<u32>(id(4)), Some(41), "{name}");
+            let found = Found::Scanned {
+                place: at,
+                newer_unread: true,
+            };
+            assert_eq!(pdf.xref().find(id(4)), found, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_scan_does_not_take_a_header_quoted_in_a_comment() {
+        let pdf = scanned(&format!(
+            "{SCAN_HEAD}4 0 obj\n<< /A % 5 0 obj\n99 >>\nendobj\n5 0 obj\n55\nendobj\n"
+        ));
+        assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(5, 0)), Some(55));
+    }
+
+    #[test]
+    fn a_scan_does_not_take_a_header_in_a_comment() {
+        let pdf = scanned(&format!("{SCAN_HEAD}% 5 0 obj\n5 0 obj\n55\nendobj\n"));
+        assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(5, 0)), Some(55));
+    }
+
+    #[test]
+    fn a_scan_does_not_take_a_header_as_a_value() {
+        let pdf = scanned(&format!("{SCAN_HEAD}4 0 obj 5 0 obj\n55\nendobj\n"));
+        assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(5, 0)), Some(55));
+    }
+
+    #[test]
+    fn a_scan_does_not_take_a_header_with_a_letter_stuck_to_the_number() {
+        let found = candidates(b"%PDF-1.7\nx4 0 obj\n44\nendobj\n");
+        assert!(found.is_empty());
+    }
+
     fn with_rows(pdf: String, entries: impl IntoIterator<Item = (u32, EntryType)>) -> XRef {
         let table = Table {
             rows: entries
@@ -3341,7 +3486,7 @@ mod tests {
         assert_eq!(places, expected);
         // Without the table, only what the file itself shows.
         let xref = scan_of(pdf.into_bytes());
-        assert_eq!(lost(&xref), [5, 7]);
+        assert_eq!(lost(&xref), [5, 6, 7]);
     }
 
     #[test]
