@@ -26,7 +26,7 @@ use crate::util::{find_needle, findr_needle};
 use crate::{PdfData, object};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Deref, Range};
@@ -57,7 +57,7 @@ pub(crate) fn fallback(data: PdfData, password: &[u8]) -> Result<Option<XRef>, X
     let Some(input) = scan.input else {
         return Ok(None);
     };
-    let copies = Copies::new(scan.copies, scan.unread_streams);
+    let copies = Copies::of_scan(scan);
     match XRef::new(data.clone(), Table::of_copies(copies), input, password) {
         Ok(xref) => Ok(Some(xref)),
         Err(XRefError::Encryption(error)) => Err(XRefError::Encryption(error)),
@@ -278,6 +278,41 @@ fn walk(data: &[u8], found: &[(ObjectIdentifier, usize)]) -> Vec<Copy> {
     copies
 }
 
+/// The headers that a walk dropped though they are in no stream: an unclosed string may have run over
+/// their objects.
+fn swallowed(
+    data: &[u8],
+    found: &[(ObjectIdentifier, usize)],
+    walked: &[Copy],
+) -> Vec<(ObjectIdentifier, usize)> {
+    let mut swallowed = vec![];
+    let mut walked = walked.iter().peekable();
+    let mut owner = None;
+    let mut text = 0;
+    for &(id, offset) in found {
+        if let Some(copy) = walked.next_if(|copy| copy.offset == offset) {
+            owner = Some(copy);
+            continue;
+        }
+        if let Some(copy) = owner.take() {
+            let mut reader = Reader::new(&data[copy.offset..]);
+            let object =
+                reader.read_with_context::<IndirectObject<Stream<'_>>>(&ReaderContext::dummy());
+            text = match object.map(IndirectObject::get) {
+                Some(stream) => {
+                    let end = stream.dict().data().as_ptr_range().end.addr();
+                    end - data.as_ptr().addr()
+                }
+                None => copy.past,
+            };
+        }
+        if offset < text {
+            swallowed.push((id, offset));
+        }
+    }
+    swallowed
+}
+
 #[derive(Debug, Clone)]
 struct Trailer<'a> {
     offset: usize,
@@ -377,7 +412,7 @@ fn is_object_stream(dict: &Dict<'_>) -> bool {
 fn plain_xref(data: &PdfData, copies: &[Copy], decryptor: &Option<Decryptor>) -> XRef {
     XRef(Inner::Some(Arc::new(SomeRepr {
         data: Arc::new(Data::new(data.clone())),
-        table: Arc::new(Table::of_copies(Copies::new(copies.to_vec(), vec![]))),
+        table: Arc::new(Table::of_copies(Copies::new(copies.to_vec()))),
         metadata: Arc::new(Metadata::default()),
         decryptor: decryptor.clone().map(Arc::new),
         has_ocgs: false,
@@ -498,13 +533,17 @@ struct Scan<'a> {
     copies: Vec<Copy>,
     /// Where the object streams that can't be read are, in file order.
     unread_streams: Vec<usize>,
+    /// As [`swallowed`] gives them.
+    swallowed: Vec<(ObjectIdentifier, usize)>,
     input: Option<XRefInput<'a>>,
 }
 
 impl<'a> Scan<'a> {
     fn of(data: &'a PdfData, password: &[u8]) -> Result<Self, XRefError> {
         let bytes = data.as_ref();
-        let plain = walk(bytes, &candidates(bytes));
+        let headers = candidates(bytes);
+        let plain = walk(bytes, &headers);
+        let swallowed = swallowed(bytes, &headers, &plain);
         let found = trailers(bytes, &plain);
         let encrypted = found.iter().any(|t| t.dict.contains_key(ENCRYPT));
 
@@ -615,6 +654,7 @@ impl<'a> Scan<'a> {
         Ok(Self {
             copies,
             unread_streams,
+            swallowed,
             input,
         })
     }
@@ -635,17 +675,27 @@ struct Copies {
     /// Sorted by identifier, then in file order.
     by_id: Vec<u32>,
     unread_streams: Vec<usize>,
+    /// Where an object without a copy may be that nobody can read.
+    swallowed: BTreeMap<ObjectIdentifier, usize>,
 }
 
 impl Copies {
-    fn new(in_file_order: Vec<Copy>, unread_streams: Vec<usize>) -> Self {
+    fn new(in_file_order: Vec<Copy>) -> Self {
         let count = u32::try_from(in_file_order.len()).unwrap_or(u32::MAX);
         let mut by_id: Vec<_> = (0..count).collect();
         by_id.sort_by_key(|index| in_file_order[*index as usize].id);
         Self {
             in_file_order,
             by_id,
-            unread_streams,
+            ..Self::default()
+        }
+    }
+
+    fn of_scan(scan: Scan<'_>) -> Self {
+        Self {
+            unread_streams: scan.unread_streams,
+            swallowed: scan.swallowed.into_iter().collect(),
+            ..Self::new(scan.copies)
         }
     }
 
@@ -676,11 +726,20 @@ impl Copies {
             .map(|copies| self.at(copies[0]).id)
     }
 
+    /// The headers of objects without a copy that are in the text of another object.
+    fn swallowed(&self) -> impl Iterator<Item = (ObjectIdentifier, usize)> {
+        let swallowed = self.swallowed.iter().map(|(id, offset)| (*id, *offset));
+        swallowed.filter(|(id, _)| self.of(*id).next().is_none())
+    }
+
     fn has_number(&self, number: u32) -> bool {
         let start = self
             .by_id
             .partition_point(|index| self.at(*index).id.obj_number < number);
+        let first = ObjectIdentifier::new(number, i32::MIN);
+        let last = ObjectIdentifier::new(number, i32::MAX);
         (self.by_id.get(start)).is_some_and(|index| self.at(*index).id.obj_number == number)
+            || self.swallowed.range(first..=last).next().is_some()
     }
 
     /// Whether the place is in an object that can be read to its end.
@@ -964,12 +1023,18 @@ impl XRef {
             if !copies.unread_streams.is_empty() {
                 return None;
             }
-            for id in copies.ids() {
+            let newest = copies.ids().filter_map(|id| {
+                let newest = copies.of(id).next_back()?;
+                Some((id, newest.entry()))
+            });
+            let swallowed = copies.swallowed();
+            let swallowed = swallowed.map(|(id, offset)| (id, EntryType::Normal(offset)));
+            for (id, entry) in newest.chain(swallowed) {
                 let is_listed = meant.is_some_and(|meant| {
                     rows.contains_key(&id) || !meant.is_in_doubt(id.obj_number)
                 });
-                if !is_listed && let Some(newest) = copies.of(id).next_back() {
-                    places.push((id, place(newest.entry())));
+                if !is_listed {
+                    places.push((id, place(entry)));
                 }
             }
         }
@@ -1147,6 +1212,8 @@ impl XRef {
             }
             unread.get_or_insert(entry);
         }
+        let swallowed = copies.swallowed.get(&id);
+        let unread = unread.or(swallowed.map(|offset| EntryType::Normal(*offset)));
         Some(match unread {
             Some(_) => Answer {
                 entry: unread,
@@ -1525,7 +1592,7 @@ impl Table {
     /// Made of the file alone, as an object that is read here could wait for it.
     fn copies(&self, data: &PdfData, password: &[u8]) -> &Copies {
         self.copies.get_or_init(|| match Scan::of(data, password) {
-            Ok(scan) => Copies::new(scan.copies, scan.unread_streams),
+            Ok(scan) => Copies::of_scan(scan),
             Err(_) => Copies::unknown(),
         })
     }
@@ -2458,7 +2525,6 @@ fn parse_metadata(info_dict: &Dict<'_>) -> Metadata {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::collections::BTreeMap;
     use alloc::format;
     use alloc::string::{String, ToString};
 
@@ -3123,6 +3189,59 @@ mod tests {
     fn a_scan_finds_the_object_after_an_unclosed_string() {
         let pdf = scanned(&format!("{SCAN_HEAD}4 0 obj\n(abc\n5 0 obj\n55\nendobj\n"));
         assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(5, 0)), Some(55));
+    }
+
+    #[test]
+    fn a_scan_tells_of_an_object_that_an_unclosed_string_ran_over() {
+        let hidden = "5 0 obj\n55\nendobj\n6 0 obj\n(6)\nendobj\n";
+        let copy = "5 0 obj\n56\nendobj\n";
+        let length = hidden.len() + 1;
+        for (name, objects, is_lost) in [
+            (
+                "a string",
+                format!("4 0 obj\n(a\nendobj\n{hidden})\nendobj\n"),
+                true,
+            ),
+            (
+                "a dictionary",
+                format!("4 0 obj\n<< /A (a\nendobj\n{hidden}) >>\nendobj\n"),
+                true,
+            ),
+            (
+                "the dictionary of a stream",
+                format!("4 0 obj\n<< /A (\n{hidden}) /Length 1 >>\nstream\na\nendstream\nendobj\n"),
+                true,
+            ),
+            (
+                "a stream",
+                format!("4 0 obj\n<< /Length {length} >>\nstream\n\n{hidden}\nendstream\nendobj\n"),
+                false,
+            ),
+        ] {
+            for has_copy in [false, true] {
+                let copy = if has_copy { copy } else { "" };
+                let objects = format!("{SCAN_HEAD}{copy}{objects}");
+                let pdf = scanned(&objects);
+                let xref = pdf.xref();
+                let at = |header| pdf_find(pdf.data().as_ref(), header);
+                assert!(xref.get::<Object<'_>>(id(4)).is_some(), "{name}");
+                let six = ObjectPlace::Offset(at("6 0 obj"));
+                let lost = match is_lost {
+                    true => Found::Lost(Some(six)),
+                    false => Found::Nothing,
+                };
+                assert_eq!(xref.find(id(6)), lost, "{name}");
+                let places = xref.object_places().unwrap();
+                assert_eq!(places.contains(&(id(6), six)), is_lost, "{name}");
+                if has_copy {
+                    assert_eq!(xref.find(id(5)), copy_at(at("5 0 obj")), "{name}");
+                    assert_eq!(
+                        places.iter().filter(|(place, _)| *place == id(5)).count(),
+                        1
+                    );
+                }
+            }
+        }
     }
 
     #[test]
