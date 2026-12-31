@@ -8,9 +8,9 @@ use crate::object::Null;
 use crate::object::ObjectIdentifier;
 use crate::object::Stream;
 use crate::object::dict::keys::{
-    AUTHOR, CREATION_DATE, CREATOR, ENCRYPT, FIRST, ID, INDEX, INFO, KEYWORDS, LENGTH, METADATA,
-    MOD_DATE, N, OCPROPERTIES, PAGES, PREV, PRODUCER, ROOT, SIZE, SUBJECT, TITLE, TYPE, VERSION, W,
-    XREF_STM,
+    AUTHOR, CREATION_DATE, CREATOR, ENCRYPT, FILTER, FIRST, ID, INDEX, INFO, KEYWORDS, LENGTH,
+    METADATA, MOD_DATE, N, OCPROPERTIES, PAGES, PREV, PRODUCER, ROOT, SIZE, SUBJECT, TITLE, TYPE,
+    VERSION, W, XREF_STM,
 };
 use crate::object::indirect::IndirectObject;
 use crate::object::stream::DecodeFailure;
@@ -200,6 +200,43 @@ struct Copy {
     past: usize,
     readable: bool,
     packed: Option<u32>,
+    in_doubt: bool,
+    doubt_span: bool,
+}
+
+#[derive(Clone, Copy)]
+struct StreamTail {
+    latest_end: usize,
+    confirmed: bool,
+    filtered: bool,
+}
+
+struct ReadPlain {
+    past: usize,
+    stream: Option<StreamTail>,
+}
+
+fn stream_filtered(dict: &Dict<'_>) -> bool {
+    match dict.get::<Name<'_>>(FILTER) {
+        Some(name) => name.as_ref() != b"Crypt",
+        None => match dict.get::<Array<'_>>(FILTER) {
+            Some(array) => array
+                .iter::<Name<'_>>()
+                .any(|name| name.as_ref() != b"Crypt"),
+            None => dict.contains_key(FILTER),
+        },
+    }
+}
+
+fn extend_past(data: &[u8], mut past: usize) -> usize {
+    let mut at = past;
+    while data.get(at).is_some_and(|b| is_white_space_character(*b)) {
+        at += 1;
+    }
+    if data[at..].starts_with(b"endobj") {
+        past = at + b"endobj".len();
+    }
+    past
 }
 
 impl Copy {
@@ -208,6 +245,11 @@ impl Copy {
             Some(index) => EntryType::StreamCopy(self.offset, index),
             None => EntryType::Normal(self.offset),
         }
+    }
+
+    /// Whether it can be read and is no quote.
+    fn is_certain(&self) -> bool {
+        self.readable && !self.in_doubt
     }
 }
 
@@ -218,7 +260,8 @@ fn read_plain(
     id: ObjectIdentifier,
     last: &FxHashMap<ObjectIdentifier, usize>,
     headers: &FxHashSet<usize>,
-) -> Option<usize> {
+    ends: &[usize],
+) -> Option<ReadPlain> {
     let ctx = ReaderContext::dummy();
     let mut reader = Reader::new(&data[offset..]);
     let mut head = reader.clone();
@@ -233,8 +276,17 @@ fn read_plain(
         return None;
     }
     match object.get() {
-        Object::Stream(stream) => stream_object_end(data, offset, &stream, last),
-        _ => Some(offset + reader.offset),
+        Object::Stream(stream) => {
+            let tail = stream_tail(data, offset, &stream, last, ends)?;
+            Some(ReadPlain {
+                past: tail.latest_end,
+                stream: Some(tail),
+            })
+        }
+        _ => Some(ReadPlain {
+            past: offset + reader.offset,
+            stream: None,
+        }),
     }
 }
 
@@ -258,12 +310,13 @@ fn stream_length(
     read_object(data, *last.get(&id)?, &ReaderContext::dummy())
 }
 
-fn stream_object_end(
+fn stream_tail(
     data: &[u8],
     offset: usize,
     stream: &Stream<'_>,
     last: &FxHashMap<ObjectIdentifier, usize>,
-) -> Option<usize> {
+    ends: &[usize],
+) -> Option<StreamTail> {
     let mut reader = Reader::new(&data[offset..]);
     reader.read_without_context::<ObjectIdentifier>()?;
     reader.skip_white_spaces_and_comments();
@@ -282,6 +335,7 @@ fn stream_object_end(
         return None;
     }
     let start = value + reader.offset;
+    let filtered = stream_filtered(stream.dict());
     let length =
         stream_length(stream.dict(), data, last).or_else(|| stream.dict().get::<usize>(LENGTH));
     if let Some(length) = length
@@ -294,11 +348,20 @@ fn stream_object_end(
             .get(at..)
             .is_some_and(|tail| tail.starts_with(b"endstream"))
         {
-            return Some(at + b"endstream".len());
+            return Some(StreamTail {
+                latest_end: at + b"endstream".len(),
+                confirmed: true,
+                filtered,
+            });
         }
     }
-    let at = find_needle(&data[start..], b"endstream")?;
-    Some(start + at + b"endstream".len())
+    let index = ends.partition_point(|end| *end < start);
+    let at = *ends.get(index)?;
+    Some(StreamTail {
+        latest_end: at + b"endstream".len(),
+        confirmed: false,
+        filtered,
+    })
 }
 
 /// Every copy in file order, with the ones inside a readable object dropped.
@@ -309,37 +372,127 @@ fn walk(data: &[u8], found: &[Header]) -> Vec<Copy> {
         last.insert(header.id, header.offset);
         headers.insert(header.offset);
     }
-    let mut copies = vec![];
+    let mut ends = vec![];
+    let mut pos = 0;
+    while let Some(at) = find_needle(&data[pos..], b"endstream") {
+        ends.push(pos + at);
+        pos += at + 1;
+    }
+
+    struct Pending {
+        latest_end: usize,
+        filtered: bool,
+        stream_index: usize,
+    }
+
+    fn push_read(
+        copies: &mut Vec<Copy>,
+        owned: &mut usize,
+        pending: &mut Option<Pending>,
+        data: &[u8],
+        header: Header,
+        read: ReadPlain,
+        in_doubt: bool,
+    ) {
+        let (past, doubt_span) = match read.stream {
+            Some(tail) if !tail.confirmed => (tail.latest_end, !tail.filtered),
+            _ => (extend_past(data, read.past), false),
+        };
+        let at = copies.len();
+        copies.push(Copy {
+            id: header.id,
+            offset: header.offset,
+            past,
+            readable: true,
+            packed: None,
+            in_doubt,
+            doubt_span,
+        });
+        if let Some(tail) = read.stream
+            && !tail.confirmed
+        {
+            *pending = Some(Pending {
+                latest_end: tail.latest_end,
+                filtered: tail.filtered,
+                stream_index: at,
+            });
+            *owned = header.offset;
+        } else {
+            *owned = past;
+        }
+    }
+
+    let mut copies: Vec<Copy> = vec![];
     let mut owned = 0;
-    for header in found {
+    let mut pending: Option<Pending> = None;
+    let mut doubt_active = false;
+    for &header in found {
         let (id, offset) = (header.id, header.offset);
+        if let Some(p) = &pending
+            && offset >= p.latest_end
+        {
+            let extended = extend_past(data, p.latest_end);
+            copies[p.stream_index].past = extended;
+            owned = owned.max(extended);
+            pending = None;
+            doubt_active = false;
+        }
         if offset < owned {
             continue;
         }
-        match read_plain(data, offset, id, &last, &headers) {
-            Some(mut past) => {
-                let mut at = past;
-                while data.get(at).is_some_and(|b| is_white_space_character(*b)) {
-                    at += 1;
-                }
-                if data[at..].starts_with(b"endobj") {
-                    past = at + b"endobj".len();
-                }
-                owned = past;
-                copies.push(Copy {
-                    id,
-                    offset,
-                    past,
-                    readable: true,
-                    packed: None,
-                });
+        if let Some(p) = &pending {
+            if !header.is_plain {
+                continue;
             }
+            if p.filtered {
+                match read_plain(data, offset, id, &last, &headers, &ends) {
+                    Some(read) => {
+                        copies[p.stream_index].past = offset;
+                        owned = offset;
+                        pending = None;
+                        doubt_active = false;
+                        push_read(
+                            &mut copies,
+                            &mut owned,
+                            &mut pending,
+                            data,
+                            header,
+                            read,
+                            false,
+                        );
+                    }
+                    None => copies.push(Copy {
+                        id,
+                        offset,
+                        past: offset,
+                        readable: false,
+                        packed: None,
+                        in_doubt: false,
+                        doubt_span: false,
+                    }),
+                }
+                continue;
+            }
+            doubt_active = true;
+        }
+        match read_plain(data, offset, id, &last, &headers, &ends) {
+            Some(read) => push_read(
+                &mut copies,
+                &mut owned,
+                &mut pending,
+                data,
+                header,
+                read,
+                doubt_active,
+            ),
             None => copies.push(Copy {
                 id,
                 offset,
                 past: offset,
                 readable: false,
                 packed: None,
+                in_doubt: doubt_active,
+                doubt_span: false,
             }),
         }
     }
@@ -411,6 +564,7 @@ fn owner(copies: &[Copy], at: usize) -> Option<&Copy> {
 struct Trailer<'a> {
     offset: usize,
     dict: Dict<'a>,
+    in_doubt: bool,
 }
 
 /// The trailers and cross-reference stream dictionaries outside what read.
@@ -421,14 +575,20 @@ fn trailers<'a>(data: &'a [u8], copies: &[Copy]) -> Vec<Trailer<'a>> {
     while let Some(at) = find_needle(&data[pos..], b"trailer") {
         let at = pos + at;
         pos = at + 1;
-        if owner(copies, at).is_some() {
-            continue;
-        }
+        let in_doubt = match owner(copies, at) {
+            None => false,
+            Some(copy) if copy.doubt_span => true,
+            Some(_) => continue,
+        };
         let mut reader = Reader::new(&data[at + b"trailer".len()..]);
         reader.skip_white_spaces_and_comments();
         dict_starts.insert(at + b"trailer".len() + reader.offset());
         if let Some(dict) = reader.read_with_context::<Dict<'_>>(&ReaderContext::dummy()) {
-            found.push(Trailer { offset: at, dict });
+            found.push(Trailer {
+                offset: at,
+                dict,
+                in_doubt,
+            });
         }
     }
     for copy in copies
@@ -441,6 +601,7 @@ fn trailers<'a>(data: &'a [u8], copies: &[Copy]) -> Vec<Trailer<'a>> {
             found.push(Trailer {
                 offset: copy.offset,
                 dict: stream.dict().clone(),
+                in_doubt: copy.doubt_span,
             });
         }
     }
@@ -448,14 +609,23 @@ fn trailers<'a>(data: &'a [u8], copies: &[Copy]) -> Vec<Trailer<'a>> {
     while let Some(at) = find_needle(&data[pos..], b"<<") {
         let at = pos + at;
         pos = at + 1;
-        if owner(copies, at).is_some() || dict_starts.contains(&at) {
+        let in_doubt = match owner(copies, at) {
+            None => false,
+            Some(copy) if copy.doubt_span => true,
+            Some(_) => continue,
+        };
+        if dict_starts.contains(&at) {
             continue;
         }
         let mut reader = Reader::new(&data[at..]);
         if let Some(dict) = reader.read_with_context::<Dict<'_>>(&ReaderContext::dummy())
             && dict.contains_key(ROOT)
         {
-            found.push(Trailer { offset: at, dict });
+            found.push(Trailer {
+                offset: at,
+                dict,
+                in_doubt,
+            });
         }
     }
     found.sort_by_key(|trailer| trailer.offset);
@@ -537,6 +707,8 @@ fn packed_copies(stream_copy: &Copy, stream: &ObjectStream) -> (Vec<Copy>, bool)
             past: stream_copy.past,
             readable,
             packed: Some(index),
+            in_doubt: stream_copy.in_doubt || stream_copy.doubt_span,
+            doubt_span: false,
         });
     }
     (packed, false)
@@ -578,6 +750,7 @@ fn unpack_pass(
     bytes: &[u8],
     data: &PdfData,
     plain: &[Copy],
+    objstms: &[Copy],
     decryptor: &Option<Decryptor>,
     key: &[u8],
     attempted: &mut BTreeSet<(usize, Vec<u8>)>,
@@ -586,10 +759,7 @@ fn unpack_pass(
 ) {
     let prelim = plain_xref(data, plain, decryptor);
     let ctx = ReaderContext::new(&prelim, false);
-    for copy in plain
-        .iter()
-        .filter(|copy| copy.readable && object_stream_dict(bytes, copy).is_some())
-    {
+    for copy in objstms {
         if !attempted.insert((copy.offset, key.to_vec())) {
             continue;
         }
@@ -599,6 +769,18 @@ fn unpack_pass(
             if !unread {
                 streams.entry(copy.offset).or_insert(stream);
             }
+        }
+    }
+}
+
+fn merge_packed(newest: &mut FxHashMap<ObjectIdentifier, Copy>, packed: &[Copy], from: usize) {
+    for copy in &packed[from..] {
+        if copy.readable
+            && newest
+                .get(&copy.id)
+                .is_none_or(|current| copy.offset >= current.offset)
+        {
+            newest.insert(copy.id, *copy);
         }
     }
 }
@@ -626,20 +808,39 @@ impl<'a> Scan<'a> {
         let mut chosen: Option<Trailer<'a>> = None;
         let mut fallback_trailer: Option<Trailer<'a>> = None;
 
+        let objstms: Vec<Copy> = plain
+            .iter()
+            .filter(|copy| copy.readable && object_stream_dict(bytes, copy).is_some())
+            .copied()
+            .collect();
+        let mut seen_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut newest_readable: FxHashMap<ObjectIdentifier, Copy> = FxHashMap::default();
+        for copy in plain.iter().filter(|copy| copy.readable) {
+            newest_readable.insert(copy.id, *copy);
+        }
         if !encrypted {
+            seen_keys.insert(vec![]);
             unpack_pass(
                 bytes,
                 data,
                 &plain,
+                &objstms,
                 &None,
                 &[],
                 &mut attempted,
                 &mut packed,
                 &mut streams,
             );
+            merge_packed(&mut newest_readable, &packed, 0);
         }
 
-        for trailer in found.iter().rev() {
+        let ordered: Vec<&Trailer<'_>> = found
+            .iter()
+            .rev()
+            .filter(|trailer| !trailer.in_doubt)
+            .chain(found.iter().rev().filter(|trailer| trailer.in_doubt))
+            .collect();
+        for trailer in ordered {
             let decryptor = match decryptor_for(trailer, bytes, &newest, password) {
                 Ok(decryptor) => decryptor,
                 Err(error) => {
@@ -652,30 +853,29 @@ impl<'a> Scan<'a> {
             if fallback_trailer.is_none() {
                 fallback_trailer = Some(trailer.clone());
             }
-            unpack_pass(
-                bytes,
-                data,
-                &plain,
-                &decryptor,
-                &encrypt_key(trailer),
-                &mut attempted,
-                &mut packed,
-                &mut streams,
-            );
-            let mut copies = plain.clone();
-            copies.extend(packed.iter().copied());
-            copies.sort_by_key(|copy| copy.offset);
+            let packed_before = packed.len();
+            let key = encrypt_key(trailer);
+            if seen_keys.insert(key.clone()) {
+                unpack_pass(
+                    bytes,
+                    data,
+                    &plain,
+                    &objstms,
+                    &decryptor,
+                    &key,
+                    &mut attempted,
+                    &mut packed,
+                    &mut streams,
+                );
+            }
+            merge_packed(&mut newest_readable, &packed, packed_before);
             let root_ok = match trailer.dict.get_raw::<Dict<'_>>(ROOT) {
                 Some(MaybeRef::NotRef(dict)) => dict.contains_key(PAGES),
                 Some(MaybeRef::Ref(reference)) => {
                     let id = ObjectIdentifier::new(reference.obj_number, reference.gen_number);
-                    copies
-                        .iter()
-                        .rev()
-                        .find(|copy| copy.readable && copy.id == id)
-                        .is_some_and(|copy| {
-                            copy_dict_is(bytes, copy, &streams, |dict| dict.contains_key(PAGES))
-                        })
+                    newest_readable.get(&id).is_some_and(|copy| {
+                        copy_dict_is(bytes, copy, &streams, |dict| dict.contains_key(PAGES))
+                    })
                 }
                 None => false,
             };
@@ -707,12 +907,17 @@ impl<'a> Scan<'a> {
             .map(|copy| copy.offset)
             .collect();
 
-        let last_catalog = copies.iter().rev().find(|copy| {
+        let is_catalog = |copy: &Copy| {
             copy.readable
                 && copy_dict_is(bytes, copy, &streams, |dict| {
                     dict.get::<Name<'_>>(TYPE).as_deref() == Some(b"Catalog")
                 })
-        });
+        };
+        let last_catalog = copies
+            .iter()
+            .rev()
+            .find(|copy| is_catalog(copy) && !copy.in_doubt)
+            .or_else(|| copies.iter().rev().find(|copy| is_catalog(copy)));
         let input = match (&chosen, last_catalog, &fallback_trailer) {
             (Some(trailer), _, _) => Some(XRefInput::TrailerDictData(trailer.dict.data())),
             (None, Some(catalog), _) => Some(XRefInput::RootRef(catalog.id)),
@@ -791,9 +996,12 @@ impl Copies {
             .chain(swallowed.filter(|id| self.of(*id).next().is_none()))
     }
 
-    /// Where the newest copy of an object is, whether or not it can be read.
+    /// Where the newest copy of an object is, whether or not it can be read. One in doubt counts
+    /// only if no other can be read.
     fn newest(&self, id: ObjectIdentifier) -> Option<EntryType> {
-        let copy = self.of(id).next_back();
+        let is_any_certain = self.of(id).any(Copy::is_certain);
+        let mut newest_first = self.of(id).rev();
+        let copy = newest_first.find(|copy| !copy.in_doubt || !is_any_certain);
         let offset = copy.map(|copy| copy.offset);
         match self.swallowed.get(&id) {
             Some(at) if Some(*at) > offset => Some(EntryType::Normal(*at)),
@@ -1217,12 +1425,15 @@ impl XRef {
             return (Found::Nothing, None);
         };
         let mut newer_unread = doubted;
-        for copy in copies.of(id).rev() {
-            if ctx.plain_only() && copy.packed.is_some() {
-                continue;
-            }
+        let of_id = || {
+            let copies = copies.of(id).rev();
+            copies.filter(|copy| !ctx.plain_only() || copy.packed.is_none())
+        };
+        let is_any_certain = of_id().any(Copy::is_certain);
+        for copy in of_id() {
             let entry = copy.entry();
             if copy.readable
+                && (copy.is_certain() || !is_any_certain)
                 && let Some(read) = self.read_at(id, entry, ctx)
             {
                 newer_unread |= read.newer_unread
@@ -2981,6 +3192,13 @@ mod tests {
         crate::pdf::Pdf::new(pdf.into_bytes()).unwrap()
     }
 
+    fn is_in_question(pdf: &crate::pdf::Pdf, id: ObjectIdentifier) -> bool {
+        match pdf.xref().find(id) {
+            Found::Scanned { newer_unread, .. } => newer_unread,
+            found => matches!(found, Found::Lost(_)),
+        }
+    }
+
     fn packed_copy(number: u32, value: &str) -> String {
         let pairs = format!("{number} 0 ");
         format!(
@@ -3013,8 +3231,8 @@ mod tests {
              8 0 obj\n{}\nendobj\n\
              9 0 obj\n<< /Length 3 >>\nstream\n5 0 obj\n69\nendstream\nendobj\n\
              5 0 obj\n55\nendobj\n4 0 obj\n(abc\n10 0 obj\n70\nendobj\n",
-            direct.len(),
-            indirect.len()
+            direct.len() - 1,
+            indirect.len() - 1
         );
         let data = objects.as_bytes();
         let copies = walk(data, &candidates(data));
@@ -3033,6 +3251,7 @@ mod tests {
                 (7, true),
                 (8, true),
                 (9, true),
+                (5, true),
                 (5, true),
                 (4, false),
                 (10, true),
@@ -3177,8 +3396,8 @@ mod tests {
              8 0 obj\n{}\nendobj\n\
              9 0 obj\n<< /Length 3 >>\nstream{wrong}endstream\nendobj\n\
              5 0 obj\n55\nendobj\n",
-            direct.len(),
-            indirect.len()
+            direct.len() - 1,
+            indirect.len() - 1
         );
         let pdf = scanned(&objects);
         assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(5, 0)), Some(55));
@@ -3309,6 +3528,64 @@ mod tests {
             };
             assert_eq!(pdf.xref().find(id(4)), found, "{name}");
         }
+    }
+
+    #[test]
+    fn a_filtered_stream_with_a_wrong_length_ends_at_the_first_object() {
+        let objects = format!(
+            "{SCAN_HEAD}6 0 obj\n<< /Length 999 /Filter /FlateDecode >>\nstream\nJUNKJUNK\n             5 0 obj\n55\nendobj\n7 0 obj\n<< /Length 3 >>\nstream\nabc\nendstream\nendobj\n"
+        );
+        let pdf = scanned(&objects);
+        let id = ObjectIdentifier::new(5, 0);
+        assert_eq!(pdf.xref().get::<u32>(id), Some(55));
+        assert!(!is_in_question(&pdf, id));
+
+        let with_older = format!(
+            "{SCAN_HEAD}5 0 obj\n50\nendobj\n6 0 obj\n<< /Length 999 /Filter /FlateDecode >>\n             stream\nJUNKJUNK\n5 0 obj\n55\nendobj\n7 0 obj\n<< /Length 3 >>\nstream\nabc\n             endstream\nendobj\n"
+        );
+        let pdf = scanned(&with_older);
+        assert_eq!(pdf.xref().get::<u32>(id), Some(55));
+        assert!(!is_in_question(&pdf, id));
+    }
+
+    #[test]
+    fn an_unfiltered_stream_with_a_wrong_length_leaves_its_objects_in_doubt() {
+        let body = |extra_before: &str, extra_after: &str| {
+            format!(
+                "{SCAN_HEAD}{extra_before}6 0 obj\n<< /Length 999 >>\nstream\nJUNKJUNK\n                 5 0 obj\n55\nendobj\n7 0 obj\n<< /Length 3 >>\nstream\nabc\nendstream\n                 endobj\n{extra_after}"
+            )
+        };
+        let id = ObjectIdentifier::new(5, 0);
+        let alone = scanned(&body("", ""));
+        assert_eq!(alone.xref().get::<u32>(id), Some(55));
+        assert!(!is_in_question(&alone, id));
+
+        let with_older = scanned(&body("5 0 obj\n50\nendobj\n", ""));
+        assert_eq!(with_older.xref().get::<u32>(id), Some(50));
+        assert!(is_in_question(&with_older, id));
+
+        let with_newer = scanned(&body("5 0 obj\n50\nendobj\n", "5 0 obj\n56\nendobj\n"));
+        assert_eq!(with_newer.xref().get::<u32>(id), Some(56));
+        assert!(!is_in_question(&with_newer, id));
+    }
+
+    #[test]
+    fn a_confirmed_stream_owns_a_whole_unpacked_pdf() {
+        let inner = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n            2 0 obj\n<< /Type /Pages /Kids [3 0 R 9 0 R] /Count 2 >>\nendobj\n            9 0 obj\n99\nendobj\n";
+        let pdf = scanned(&format!(
+            "{SCAN_HEAD}4 0 obj\n<< /Length {} >>\nstream\n{inner}endstream\nendobj\n",
+            inner.len()
+        ));
+        assert_eq!(pdf.pages().len(), 1);
+        assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(9, 0)), None);
+    }
+
+    #[test]
+    fn a_quoted_catalog_in_doubt_loses_to_the_documents_root() {
+        let pdf = scanned(&format!(
+            "{SCAN_HEAD}6 0 obj\n<< /Length 999 >>\nstream\nJUNK\n             1 0 obj\n<< /Type /Catalog /Pages 99 0 R >>\nendobj\ntrailer\n             << /Root 1 0 R >>\nendstream\nendobj\n"
+        ));
+        assert_eq!(pdf.pages().len(), 1);
     }
 
     #[test]
