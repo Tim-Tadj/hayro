@@ -903,11 +903,10 @@ impl<'a> Scan<'a> {
 
         let unread_streams = plain
             .iter()
-            .filter(|copy| match copy.readable {
-                true => {
-                    object_stream_dict(bytes, copy).is_some() && !streams.contains_key(&copy.offset)
-                }
-                false => looks_like_an_object_stream(bytes, copy.offset),
+            .filter(|copy| {
+                !streams.contains_key(&copy.offset)
+                    && (object_stream_dict(bytes, copy).is_some()
+                        || !copy.has_end && looks_like_an_object_stream(bytes, copy.offset))
             })
             .map(|copy| copy.offset)
             .collect();
@@ -938,7 +937,7 @@ impl<'a> Scan<'a> {
     }
 }
 
-/// Whether the object at `offset`, which can't be read, may be an object stream.
+/// Whether the object at `offset`, which can't be read to its end, may be an object stream.
 fn looks_like_an_object_stream(data: &[u8], offset: usize) -> bool {
     const HEAD: usize = 1024;
     let head = &data[offset..data.len().min(offset + HEAD)];
@@ -3626,6 +3625,19 @@ mod tests {
         let pdf = scanned(&filtered);
         assert_eq!(pdf.xref().get::<u32>(id), Some(99));
         assert!(!is_in_question(&pdf, id));
+    }
+
+    #[test]
+    fn a_cut_off_object_stream_may_have_held_any_object() {
+        for filter in ["", "/Filter /FlateDecode "] {
+            let pdf = format!(
+                "%PDF-1.7\n{SCAN_HEAD}trailer\n<< /Root 1 0 R >>\n\
+                 9 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 999 {filter}>>\nstream\n5 0 5"
+            );
+            let xref = scan_of(pdf.into_bytes());
+            assert_eq!(xref.find(id(5)), Found::Lost(None), "{filter}");
+            assert_eq!(xref.object_places(), None, "{filter}");
+        }
     }
 
     #[test]
