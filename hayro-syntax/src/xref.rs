@@ -272,13 +272,29 @@ fn read_plain(
     if !value_starts(&data[offset + head.offset..]) {
         return None;
     }
+    {
+        let mut probe = reader.clone();
+        probe.read_without_context::<ObjectIdentifier>()?;
+        probe.skip_white_spaces_and_comments();
+        if let Some(dict) = probe.read_with_context::<Dict<'_>>(&ctx) {
+            let mut after = probe.clone();
+            after.skip_white_spaces_and_comments();
+            if after.forward_tag(b"stream").is_some() {
+                let tail = stream_tail(data, offset, &dict, last, ends)?;
+                return Some(ReadPlain {
+                    past: tail.latest_end,
+                    stream: Some(tail),
+                });
+            }
+        }
+    }
     let object = reader.read_with_context::<IndirectObject<Object<'_>>>(&ctx)?;
     if object.id() != &id {
         return None;
     }
     match object.get() {
         Object::Stream(stream) => {
-            let tail = stream_tail(data, offset, &stream, last, ends)?;
+            let tail = stream_tail(data, offset, stream.dict(), last, ends)?;
             Some(ReadPlain {
                 past: tail.latest_end,
                 stream: Some(tail),
@@ -308,7 +324,7 @@ fn stream_length(
 fn stream_tail(
     data: &[u8],
     offset: usize,
-    stream: &Stream<'_>,
+    dict: &Dict<'_>,
     last: &FxHashMap<ObjectIdentifier, usize>,
     ends: &[usize],
 ) -> Option<StreamTail> {
@@ -330,9 +346,8 @@ fn stream_tail(
         return None;
     }
     let start = value + reader.offset;
-    let filtered = stream_filtered(stream.dict());
-    let length =
-        stream_length(stream.dict(), data, last).or_else(|| stream.dict().get::<usize>(LENGTH));
+    let filtered = stream_filtered(dict);
+    let length = stream_length(dict, data, last).or_else(|| dict.get::<usize>(LENGTH));
     if let Some(length) = length
         && let Some(mut at) = start.checked_add(length)
     {
@@ -351,9 +366,12 @@ fn stream_tail(
         }
     }
     let index = ends.partition_point(|end| *end < start);
-    let at = *ends.get(index)?;
+    let latest_end = ends
+        .get(index)
+        .map(|at| at + b"endstream".len())
+        .unwrap_or(data.len());
     Some(StreamTail {
-        latest_end: at + b"endstream".len(),
+        latest_end,
         confirmed: false,
         filtered,
     })
@@ -3165,6 +3183,24 @@ mod tests {
             "{SCAN_HEAD}6 0 obj\n<< /Length 999 >>\nstream\nJUNK\n             1 0 obj\n<< /Type /Catalog /Pages 99 0 R >>\nendobj\ntrailer\n             << /Root 1 0 R >>\nendstream\nendobj\n"
         ));
         assert_eq!(pdf.pages().len(), 1);
+    }
+
+    #[test]
+    fn a_stream_cut_off_before_its_endstream_leaves_the_rest_in_doubt() {
+        let objects = format!(
+            "{SCAN_HEAD}5 0 obj\n50\nendobj\n7 0 obj\n<< /Length 9999 >>\nstream\n             operators operators\n5 0 obj\n99\nendobj\ncut off here"
+        );
+        let pdf = scanned(&objects);
+        let id = ObjectIdentifier::new(5, 0);
+        assert_eq!(pdf.xref().get::<u32>(id), Some(50));
+        assert!(lost_of(&objects).contains_key(&id));
+
+        let filtered = format!(
+            "{SCAN_HEAD}5 0 obj\n50\nendobj\n7 0 obj\n<< /Length 9999 /Filter /FlateDecode >>\n             stream\ngarbagegarbage\n5 0 obj\n99\nendobj\ncut"
+        );
+        let pdf = scanned(&filtered);
+        assert_eq!(pdf.xref().get::<u32>(id), Some(99));
+        assert!(!lost_of(&filtered).contains_key(&id));
     }
 
     #[test]
