@@ -151,7 +151,8 @@ fn value_starts(after: &[u8]) -> bool {
     }
 }
 
-/// Every header outside a comment, in file order, with the plain ones marked.
+/// Every header outside a comment, in file order. Between objects each counts, in the text of one
+/// only the plain ones.
 fn candidates(data: &[u8]) -> Vec<Header> {
     let mut found = vec![];
     let mut pos = 0;
@@ -224,17 +225,9 @@ fn read_plain(
     let mut head = reader.clone();
     head.read_without_context::<ObjectIdentifier>()?;
     head.skip_white_spaces_and_comments();
-    if headers.contains(&(offset + head.offset)) {
+    let value = offset + head.offset;
+    if !value_starts(&data[value..]) || headers.contains(&value) {
         return None;
-    }
-    match head.peek_byte() {
-        Some(b)
-            if b.is_ascii_digit()
-                || matches!(
-                    b,
-                    b'-' | b'+' | b'.' | b'/' | b'<' | b'[' | b'(' | b't' | b'f' | b'n'
-                ) => {}
-        _ => return None,
     }
     let object = reader.read_with_context::<IndirectObject<Object<'_>>>(&ctx)?;
     if object.id() != &id {
@@ -366,7 +359,12 @@ fn swallowed(data: &[u8], found: &[Header], walked: &[Copy]) -> Vec<(ObjectIdent
     let mut walked = walked.iter().peekable();
     let mut owner = None;
     let mut text = 0;
-    for &Header { id, offset, .. } in found {
+    for &Header {
+        id,
+        offset,
+        is_plain,
+    } in found
+    {
         if let Some(copy) = walked.next_if(|copy| copy.offset == offset) {
             owner = Some(copy);
             continue;
@@ -383,7 +381,7 @@ fn swallowed(data: &[u8], found: &[Header], walked: &[Copy]) -> Vec<(ObjectIdent
                 None => copy.past,
             };
         }
-        if offset < text {
+        if is_plain && offset < text {
             swallowed.push((id, offset));
         }
     }
@@ -1999,7 +1997,7 @@ impl Section {
     }
 }
 
-/// The identifier of the object that starts at `offset`.
+/// The header that a row leads to. Whether an object begins there is up to the row.
 fn header_at(data: &[u8], offset: usize) -> Option<ObjectIdentifier> {
     // Many rows can lead into one long number.
     const MAX_LEN: usize = 64;
@@ -3420,6 +3418,38 @@ mod tests {
     }
 
     #[test]
+    fn a_header_in_a_string_is_damage_only_if_an_object_could_begin_there() {
+        for text in [
+            "(see 5 0 obj << >>)",
+            "(see\n5 0 obj ]\n)",
+            "<< /A (1 5 0 obj 2) >>",
+        ] {
+            let pdf = scanned(&format!("{SCAN_HEAD}4 0 obj\n{text}\nendobj\n"));
+            assert_eq!(pdf.xref().find(id(5)), Found::Nothing, "{text}");
+
+            let older = "5 0 obj\n50\nendobj\n";
+            let pdf = scanned(&format!("{SCAN_HEAD}{older}4 0 obj\n{text}\nendobj\n"));
+            let at = pdf_find(pdf.data().as_ref(), older);
+            assert_eq!(pdf.xref().find(id(5)), copy_at(at), "{text}");
+        }
+    }
+
+    #[test]
+    fn garbage_behind_a_header_between_objects_is_damage() {
+        for older in [None, Some("50")] {
+            let (mut pdf, mut entries) = start();
+            let older = older.map(|older| put(&mut pdf, 5, older).1);
+            let damaged = pdf.len();
+            pdf.extend(b"5 0 obj ]\nendobj\n");
+            entries.push((5, entries[2].1 + 3));
+            let newest = put_table(&mut pdf, &entries, "");
+            let lost = Found::Lost(Some(ObjectPlace::Offset(damaged)));
+            let xref = opened(pdf, newest);
+            assert_finds(&xref, &[(5, older.map_or(lost, doubted))], "garbage");
+        }
+    }
+
+    #[test]
     fn a_scan_does_not_take_a_header_quoted_in_a_comment() {
         let pdf = scanned(&format!(
             "{SCAN_HEAD}4 0 obj\n<< /A % 5 0 obj\n99 >>\nendobj\n5 0 obj\n55\nendobj\n"
@@ -4135,6 +4165,13 @@ mod tests {
         }
     }
 
+    fn doubted(offset: usize) -> Found {
+        Found::Scanned {
+            place: ObjectPlace::Offset(offset),
+            newer_unread: true,
+        }
+    }
+
     fn row(offset: usize) -> Found {
         Found::Row(ObjectPlace::Offset(offset))
     }
@@ -4401,10 +4438,6 @@ mod tests {
         // Nobody can tell which object is freed.
         let rows: [(_, &[_]); 1] = [(5, &[Some(eight), None, Some(six)])];
         let newest = put_rows(&mut pdf, &rows, 1, &more);
-        let doubted = |offset| Found::Scanned {
-            place: ObjectPlace::Offset(offset),
-            newer_unread: true,
-        };
         let expected = [
             (4, row(old(4))),
             (6, copy_at(six)),
@@ -4429,11 +4462,11 @@ mod tests {
         let rows: [(_, &[_]); 1] = [(5, &[Some(eight), None, Some(nine)])];
         let newest = put_rows(&mut pdf, &rows, 1, &format!("/Prev {oldest}"));
         let xref = opened(pdf, newest);
-        let doubted = Found::Scanned {
-            place: ObjectPlace::Offset(entries[4].1),
-            newer_unread: true,
-        };
-        let expected = [(6, doubted), (8, copy_at(eight)), (9, copy_at(nine))];
+        let expected = [
+            (6, doubted(entries[4].1)),
+            (8, copy_at(eight)),
+            (9, copy_at(nine)),
+        ];
         assert_finds(&xref, &expected, "no shift");
         assert_eq!(numbers(&xref, [6]), [Some(6)]);
     }
