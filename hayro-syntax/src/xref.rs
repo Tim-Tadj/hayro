@@ -2150,6 +2150,125 @@ mod tests {
         }
     }
 
+    const SCAN_HEAD: &str = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+        2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+        3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>\nendobj\n";
+
+    fn scanned(objects: &str) -> crate::pdf::Pdf {
+        let pdf = format!("%PDF-1.7\n{objects}trailer\n<< /Size 99 /Root 1 0 R >>\n");
+        crate::pdf::Pdf::new(pdf.into_bytes()).unwrap()
+    }
+
+    fn packed_copy(number: u32, value: &str) -> String {
+        let pairs = format!("{number} 0 ");
+        format!(
+            "9 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length {} >>\nstream\n{pairs}{value}\n\
+             endstream\nendobj\n",
+            pairs.len(),
+            pairs.len() + value.len()
+        )
+    }
+
+    #[test]
+    fn a_scan_takes_the_newer_of_a_plain_and_a_packed_copy() {
+        let plain = "4 0 obj\n41\nendobj\n";
+        let packed = packed_copy(4, "42");
+        let packed_old = packed_copy(4, "41");
+        let plain_new = "4 0 obj\n42\nendobj\n";
+        for (name, rest) in [
+            ("packed after plain", format!("{plain}{packed}")),
+            ("plain after packed", format!("{packed_old}{plain_new}")),
+        ] {
+            let objects = format!("{SCAN_HEAD}{rest}");
+            let pdf = scanned(&objects);
+            assert!(pdf.xref().is_rebuilt(), "{name}");
+            assert_eq!(
+                pdf.xref().get::<u32>(ObjectIdentifier::new(4, 0)),
+                Some(42),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scan_opens_the_encrypted_file_with_a_wrong_startxref() {
+        let data = std::fs::read("../tests/pdfs/custom/catalog-in-objstm-aes.pdf").unwrap();
+        let sound = crate::pdf::Pdf::new(data.clone()).unwrap();
+        let found = findr_needle(&data, b"startxref").unwrap() + 9;
+        let lead = data[found..].iter().take_while(|b| is_white_space_character(**b)).count();
+        let at = found + lead;
+        let digits = data[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let value: usize = core::str::from_utf8(&data[at..at + digits])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let places = |xref: &XRef| {
+            let mut places = xref.object_places().unwrap();
+            places.sort_by_key(|(id, _)| *id);
+            places
+        };
+        for damaged_at in [0, value - 40] {
+            let mut damaged = data.clone();
+            damaged[at..at + digits].copy_from_slice(format!("{damaged_at:0width$}", width = digits).as_bytes());
+            let pdf = crate::pdf::Pdf::new(damaged).unwrap();
+            assert!(pdf.xref().is_rebuilt());
+            assert_eq!(pdf.pages().len(), sound.pages().len());
+            assert_eq!(places(pdf.xref()), places(sound.xref()));
+        }
+    }
+
+    #[test]
+    fn a_scan_finds_a_header_glued_to_endobj_and_to_the_eof_mark() {
+        let pdf = scanned(
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\
+             2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n%%EOF\
+             3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>\nendobj\n\
+             4 0 obj\n44\nendobj\n",
+        );
+        assert_eq!(pdf.pages().len(), 1);
+        assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(4, 0)), Some(44));
+    }
+
+    #[test]
+    fn a_scan_does_not_take_a_header_quoted_in_a_string_or_a_stream() {
+        let direct = "\n5 0 obj\n67\n";
+        let indirect = "\n5 0 obj\n68\n";
+        let wrong = "\n5 0 obj\n69\n";
+        let objects = format!(
+            "{SCAN_HEAD}4 0 obj\n(x\n5 0 obj\n66\n)\nendobj\n\
+             6 0 obj\n<< /Length {} >>\nstream{direct}endstream\nendobj\n\
+             7 0 obj\n<< /Length 8 0 R >>\nstream{indirect}endstream\nendobj\n\
+             8 0 obj\n{}\nendobj\n\
+             9 0 obj\n<< /Length 3 >>\nstream{wrong}endstream\nendobj\n\
+             5 0 obj\n55\nendobj\n",
+            direct.len(),
+            indirect.len()
+        );
+        let pdf = scanned(&objects);
+        assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(5, 0)), Some(55));
+        let quoted = pdf.xref().get::<object::String<'_>>(ObjectIdentifier::new(4, 0)).unwrap();
+        assert!(quoted.as_bytes().windows(7).any(|w| w == b"5 0 obj"));
+    }
+
+    #[test]
+    fn a_scan_finds_the_object_after_an_unclosed_string() {
+        let pdf = scanned(&format!("{SCAN_HEAD}4 0 obj\n(abc\n5 0 obj\n55\nendobj\n"));
+        assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(5, 0)), Some(55));
+    }
+
+    #[test]
+    fn a_scan_keeps_an_older_copy_when_the_newer_cannot_be_read() {
+        let objects = format!("{SCAN_HEAD}4 0 obj\n41\nendobj\n4 0 obj\n<< /A [1 >>\nendobj\n");
+        let pdf = scanned(&objects);
+        let id = ObjectIdentifier::new(4, 0);
+        assert_eq!(pdf.xref().get::<u32>(id), Some(41));
+        let data = PdfData::from(format!("%PDF-1.7\n{objects}trailer\n<< /Size 99 /Root 1 0 R >>\n").into_bytes());
+        let (map, _) = fallback_xref_map(&data, b"");
+        assert!(map.lost.contains_key(&id));
+        let first = objects.find("4 0 obj").unwrap() + "%PDF-1.7\n".len();
+        assert_eq!(map.xref_map.get(&id), Some(&EntryType::Normal(first)));
+    }
+
     #[test]
     fn a_repair_tells_which_objects_have_other_bytes_and_where_they_were() {
         let packed = |body: &str| {
