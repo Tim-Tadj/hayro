@@ -129,6 +129,7 @@ fn header_before(before: &[u8]) -> Option<(ObjectIdentifier, usize)> {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 struct Header {
     id: ObjectIdentifier,
     offset: usize,
@@ -719,14 +720,11 @@ impl<'a> Scan<'a> {
                     dict.get::<Name<'_>>(TYPE).as_deref() == Some(b"Catalog")
                 })
         });
-        let input = if let Some(trailer) = &chosen {
-            Some(XRefInput::TrailerDictData(trailer.dict.data()))
-        } else if let Some(catalog) = last_catalog {
-            Some(XRefInput::RootRef(catalog.id))
-        } else if let Some(trailer) = &fallback_trailer {
-            Some(XRefInput::TrailerDictData(trailer.dict.data()))
-        } else {
-            None
+        let input = match (&chosen, last_catalog, &fallback_trailer) {
+            (Some(trailer), _, _) => Some(XRefInput::TrailerDictData(trailer.dict.data())),
+            (None, Some(catalog), _) => Some(XRefInput::RootRef(catalog.id)),
+            (None, None, Some(trailer)) => Some(XRefInput::TrailerDictData(trailer.dict.data())),
+            (None, None, None) => None,
         };
 
         Ok(Self {
