@@ -2889,6 +2889,64 @@ mod tests {
     }
 
     #[test]
+    fn a_filtered_stream_with_a_wrong_length_ends_at_the_first_object() {
+        let objects = format!(
+            "{SCAN_HEAD}6 0 obj\n<< /Length 999 /Filter /FlateDecode >>\nstream\nJUNKJUNK\n             5 0 obj\n55\nendobj\n7 0 obj\n<< /Length 3 >>\nstream\nabc\nendstream\nendobj\n"
+        );
+        let pdf = scanned(&objects);
+        let id = ObjectIdentifier::new(5, 0);
+        assert_eq!(pdf.xref().get::<u32>(id), Some(55));
+        assert!(!pdf.xref().may_have_lost(id));
+
+        let with_older = format!(
+            "{SCAN_HEAD}5 0 obj\n50\nendobj\n6 0 obj\n<< /Length 999 /Filter /FlateDecode >>\n             stream\nJUNKJUNK\n5 0 obj\n55\nendobj\n7 0 obj\n<< /Length 3 >>\nstream\nabc\n             endstream\nendobj\n"
+        );
+        let pdf = scanned(&with_older);
+        assert_eq!(pdf.xref().get::<u32>(id), Some(55));
+        assert!(!pdf.xref().may_have_lost(id));
+    }
+
+    #[test]
+    fn an_unfiltered_stream_with_a_wrong_length_leaves_its_objects_in_doubt() {
+        let body = |extra_before: &str, extra_after: &str| {
+            format!(
+                "{SCAN_HEAD}{extra_before}6 0 obj\n<< /Length 999 >>\nstream\nJUNKJUNK\n                 5 0 obj\n55\nendobj\n7 0 obj\n<< /Length 3 >>\nstream\nabc\nendstream\n                 endobj\n{extra_after}"
+            )
+        };
+        let id = ObjectIdentifier::new(5, 0);
+        let alone = scanned(&body("", ""));
+        assert_eq!(alone.xref().get::<u32>(id), Some(55));
+        assert!(!alone.xref().may_have_lost(id));
+
+        let with_older = scanned(&body("5 0 obj\n50\nendobj\n", ""));
+        assert_eq!(with_older.xref().get::<u32>(id), Some(50));
+        assert!(with_older.xref().may_have_lost(id));
+
+        let with_newer = scanned(&body("5 0 obj\n50\nendobj\n", "5 0 obj\n56\nendobj\n"));
+        assert_eq!(with_newer.xref().get::<u32>(id), Some(56));
+        assert!(!with_newer.xref().may_have_lost(id));
+    }
+
+    #[test]
+    fn a_confirmed_stream_owns_a_whole_unpacked_pdf() {
+        let inner = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n            2 0 obj\n<< /Type /Pages /Kids [3 0 R 9 0 R] /Count 2 >>\nendobj\n            9 0 obj\n99\nendobj\n";
+        let pdf = scanned(&format!(
+            "{SCAN_HEAD}4 0 obj\n<< /Length {} >>\nstream\n{inner}endstream\nendobj\n",
+            inner.len()
+        ));
+        assert_eq!(pdf.pages().len(), 1);
+        assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(9, 0)), None);
+    }
+
+    #[test]
+    fn a_quoted_catalog_in_doubt_loses_to_the_documents_root() {
+        let pdf = scanned(&format!(
+            "{SCAN_HEAD}6 0 obj\n<< /Length 999 >>\nstream\nJUNK\n             1 0 obj\n<< /Type /Catalog /Pages 99 0 R >>\nendobj\ntrailer\n             << /Root 1 0 R >>\nendstream\nendobj\n"
+        ));
+        assert_eq!(pdf.pages().len(), 1);
+    }
+
+    #[test]
     fn a_scan_loses_an_object_that_begins_with_garbage() {
         let objects = format!("{SCAN_HEAD}12 0 obj ]\nendobj\n");
         let data = PdfData::from(
