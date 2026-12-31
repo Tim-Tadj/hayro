@@ -22,7 +22,7 @@ use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt};
 use crate::sync::{Arc, FxHashMap, OnceLock, RwLock, RwLockExt};
 use crate::trivia::is_white_space_character;
-use crate::util::findr_needle;
+use crate::util::{find_needle, findr_needle};
 use crate::{PdfData, object};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
@@ -264,6 +264,96 @@ fn fallback_xref_map_inner<'a>(
     }
 
     (map, input)
+}
+
+/// Where the numbers before an `obj` start, and what they read as.
+fn header_before(before: &[u8]) -> Option<(ObjectIdentifier, usize)> {
+    fn digits_back(window: &[u8], mut end: usize) -> (usize, usize) {
+        let start = end;
+        while end > 0 && window[end - 1].is_ascii_digit() {
+            end -= 1;
+        }
+        (end, start)
+    }
+
+    fn white_back(window: &[u8], mut at: usize) -> usize {
+        while at > 0 && is_white_space_character(window[at - 1]) {
+            at -= 1;
+        }
+        at
+    }
+
+    let from = before.len().saturating_sub(64);
+    let window = &before[from..];
+    let (gen_from, gen_to) = digits_back(window, white_back(window, window.len()));
+    if gen_from == gen_to {
+        return None;
+    }
+    if from + gen_from > 0
+        && before[from + gen_from - 1].is_ascii_digit()
+    {
+        return None;
+    }
+    let spaced = white_back(window, gen_from);
+    if spaced == gen_from {
+        return None;
+    }
+    let (num_from, num_to) = digits_back(window, spaced);
+    if num_from == num_to {
+        return None;
+    }
+    if from + num_from > 0
+        && before[from + num_from - 1].is_ascii_digit()
+    {
+        return None;
+    }
+    let text = |range: Range<usize>| core::str::from_utf8(&window[range]).ok();
+    let generation: i32 = text(gen_from..gen_to)?.parse().ok()?;
+    let number: u32 = text(num_from..num_to)?.parse().ok()?;
+    Some((ObjectIdentifier::new(number, generation), from + num_from))
+}
+
+fn at_line_start(before: &[u8]) -> bool {
+    let blanks = before
+        .iter()
+        .rev()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    let line = &before[..before.len() - blanks];
+    line.is_empty()
+        || line.ends_with(b"\n")
+        || line.ends_with(b"\r")
+        || line.ends_with(b"endobj")
+        || line.ends_with(b"%%EOF")
+}
+
+fn value_starts(after: &[u8]) -> bool {
+    let mut reader = Reader::new(after);
+    reader.skip_white_spaces_and_comments();
+    match reader.peek_byte() {
+        Some(b) => {
+            b.is_ascii_digit()
+                || matches!(b, b'-' | b'+' | b'.' | b'/' | b'<' | b'[' | b'(' | b't' | b'f' | b'n')
+        }
+        None => false,
+    }
+}
+
+/// Every header the file shows, in file order.
+fn candidates(data: &[u8]) -> Vec<(ObjectIdentifier, usize)> {
+    let mut found = vec![];
+    let mut pos = 0;
+    while let Some(at) = find_needle(&data[pos..], b"obj") {
+        let at = pos + at;
+        pos = at + 1;
+        if let Some((id, start)) = header_before(&data[..at])
+            && at_line_start(&data[..start])
+            && value_starts(&data[at + 3..])
+        {
+            found.push((id, start));
+        }
+    }
+    found
 }
 
 const DUMMY_XREF: XRef = XRef(Inner::Dummy);
@@ -2139,7 +2229,7 @@ mod tests {
         ] {
             let id = ObjectIdentifier::new(number, 0);
             let mut data = data.clone();
-            let at = crate::util::find_needle(&data, header.as_bytes()).unwrap();
+            let at = find_needle(&data, header.as_bytes()).unwrap();
             let sound = root_xref(data.clone().into(), b"").unwrap();
             data[at..at + wrong.len()].copy_from_slice(wrong.as_bytes());
             let xref = root_xref(data.into(), b"").unwrap();
@@ -2167,6 +2257,17 @@ mod tests {
             pairs.len(),
             pairs.len() + value.len()
         )
+    }
+
+    #[test]
+    fn a_scan_finds_every_header_at_a_line_start_or_glued() {
+        let data = b"%PDF-1.7\n1 0 obj\n41\nendobj2 0 obj\n42\nendobj\n%%EOF3 0 obj\n43\nendobj\n\
+            x4 0 obj\n44\nendobj\n5 0 obj garbage\nendobj\n";
+        let found: Vec<_> = candidates(data)
+            .iter()
+            .map(|(id, _)| id.obj_number)
+            .collect();
+        assert_eq!(found, [1, 2, 3]);
     }
 
     #[test]
