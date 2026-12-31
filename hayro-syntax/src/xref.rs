@@ -903,10 +903,13 @@ impl<'a> Scan<'a> {
 
         let unread_streams = plain
             .iter()
-            .filter(|copy| {
-                !streams.contains_key(&copy.offset)
-                    && (object_stream_dict(bytes, copy).is_some()
-                        || !copy.has_end && looks_like_an_object_stream(bytes, copy.offset))
+            .filter(|copy| !streams.contains_key(&copy.offset))
+            .filter(|copy| match copy.readable {
+                true if copy.has_end => object_stream_dict(bytes, copy).is_some(),
+                // Cut off, it reads as a dictionary only.
+                true => read_object(bytes, copy.offset, &ReaderContext::dummy())
+                    .is_some_and(|dict| is_object_stream(&dict)),
+                false => looks_like_an_object_stream(bytes, copy.offset),
             })
             .map(|copy| copy.offset)
             .collect();
@@ -937,7 +940,7 @@ impl<'a> Scan<'a> {
     }
 }
 
-/// Whether the object at `offset`, which can't be read to its end, may be an object stream.
+/// Whether the object at `offset`, which can't be read, may be an object stream.
 fn looks_like_an_object_stream(data: &[u8], offset: usize) -> bool {
     const HEAD: usize = 1024;
     let head = &data[offset..data.len().min(offset + HEAD)];
@@ -3638,6 +3641,12 @@ mod tests {
             assert_eq!(xref.find(id(5)), Found::Lost(None), "{filter}");
             assert_eq!(xref.object_places(), None, "{filter}");
         }
+
+        let sound = packed_copy(7, "70");
+        let image = "6 0 obj\n<< /Length 999 /Filter /DCTDecode >>\nstream\nJUNK\n";
+        let pdf = scanned(&format!("{SCAN_HEAD}{image}{sound}"));
+        assert_eq!(pdf.xref().find(id(5)), Found::Nothing);
+        assert_eq!(pdf.xref().get::<u32>(id(7)), Some(70));
     }
 
     #[test]
