@@ -1107,7 +1107,7 @@ impl XRef {
                 }
             }
         }
-        if table.by_scan || meant.is_some_and(|meant| meant.doubt.is_some()) {
+        if table.by_scan || meant.is_some_and(|meant| meant.is_open) {
             let copies = self.copies()?;
             if !copies.unread_streams.is_empty() {
                 return None;
@@ -1679,11 +1679,19 @@ impl Table {
             let mut meant = Meant::default();
             let mut listed = Listed::new(&mut meant.rows);
             let misleads = self.sections.iter().map(misleads).collect();
-            listed.meaning = Some(Meaning::new(data, &self.rows, misleads));
+            listed.meaning = Some(Meaning {
+                data,
+                written: &self.rows,
+                misleads,
+                is_misled: false,
+                used: vec![],
+                free: vec![],
+                is_open: false,
+            });
             let pos = find_last_xref_pos(data)?;
             populate_xref_chain(data, pos, &mut listed, &mut Budget::new(data.len()))?;
             meant.listed = listed.numbers;
-            meant.doubt = listed.meaning?.doubt;
+            meant.is_open = listed.meaning?.is_open;
             Some(meant)
         };
         self.meant.get_or_init(read).as_ref()
@@ -1696,15 +1704,14 @@ struct Meant {
     rows: XrefMap,
     /// The numbers with a row, also a free one.
     listed: Numbers,
-    /// `None` if each row is known to be meant for its number, or how far it is off.
-    doubt: Option<Numbers>,
+    /// Whether a row may be meant for another number. Older tables are left out then.
+    is_open: bool,
 }
 
 impl Meant {
-    /// Whether the row of an object here, or that it has none, may be meant for another.
+    /// Whether nobody knows if a table lists the object or frees it.
     fn is_in_doubt(&self, number: u32) -> bool {
-        (self.doubt.as_ref())
-            .is_some_and(|doubted| doubted.contains(number) || !self.listed.contains(number))
+        self.is_open && !self.listed.contains(number)
     }
 }
 
@@ -1975,34 +1982,16 @@ struct Meaning<'a> {
     /// Which sections do.
     misleads: Vec<bool>,
     is_misled: bool,
-    /// The rows of the subsection that is read. Those without an object have no entry.
-    rows: Vec<MisledRow>,
-    /// The rows of the section that may be meant for other numbers, nobody knows which.
-    open: Vec<MisledRow>,
-    /// How far off the other rows of the section are.
-    shifts: BTreeSet<i64>,
-    /// The numbers that open rows may be meant for, `None` without such a row.
-    doubt: Option<Numbers>,
+    /// The used rows of the subsection that is read, and the numbers of its free ones.
+    used: Vec<(ObjectIdentifier, EntryType)>,
+    free: Vec<u32>,
+    /// Whether a row may be meant for another number, nobody knows which.
+    is_open: bool,
 }
 
-type MisledRow = (ObjectIdentifier, Option<EntryType>);
-
-impl<'a> Meaning<'a> {
-    fn new(data: &'a [u8], written: &'a XrefMap, misleads: Vec<bool>) -> Self {
-        Self {
-            data,
-            written,
-            misleads,
-            is_misled: false,
-            rows: vec![],
-            open: vec![],
-            shifts: BTreeSet::new(),
-            doubt: None,
-        }
-    }
-
-    fn meant_by(&self, (id, entry): MisledRow) -> Option<ObjectIdentifier> {
-        match entry? {
+impl Meaning<'_> {
+    fn meant_by(&self, id: ObjectIdentifier, entry: EntryType) -> Option<ObjectIdentifier> {
+        match entry {
             EntryType::Normal(offset) => meant_by(self.data, self.written, id, offset),
             _ => None,
         }
@@ -2010,8 +1999,11 @@ impl<'a> Meaning<'a> {
 
     /// How far most of the rows that say something are off, `None` if they differ.
     fn shift(&self) -> Option<i64> {
-        let shift = |row: &MisledRow| Some(distance(row.0, self.meant_by(*row)?));
-        let mut shifts: Vec<_> = self.rows.iter().filter_map(shift).collect();
+        let shift = |(id, entry): &(ObjectIdentifier, EntryType)| {
+            let meant = self.meant_by(*id, *entry)?;
+            Some(i64::from(meant.obj_number) - i64::from(id.obj_number))
+        };
+        let mut shifts: Vec<_> = self.used.iter().filter_map(shift).collect();
         // What more than half of them are is also in the middle.
         shifts.sort_unstable();
         let middle = *shifts.get(shifts.len() / 2)?;
@@ -2020,19 +2012,7 @@ impl<'a> Meaning<'a> {
     }
 }
 
-fn distance(from: ObjectIdentifier, to: ObjectIdentifier) -> i64 {
-    i64::from(to.obj_number) - i64::from(from.obj_number)
-}
-
-fn moved(id: ObjectIdentifier, shift: i64) -> Option<ObjectIdentifier> {
-    let number = u32::try_from(i64::from(id.obj_number) + shift).ok()?;
-    Some(ObjectIdentifier::new(number, id.gen_number))
-}
-
 impl<'a> Listed<'a> {
-    /// In one section. With more there is no pattern.
-    const MAX_SHIFTS: usize = 8;
-
     fn new(map: &'a mut XrefMap) -> Self {
         Self {
             map,
@@ -2048,7 +2028,7 @@ impl<'a> Listed<'a> {
         if let Some(meaning) = &mut self.meaning
             && meaning.is_misled
         {
-            meaning.rows.push((ObjectIdentifier::new(number, 0), None));
+            meaning.free.push(number);
             return;
         }
         if number <= budget.number
@@ -2102,7 +2082,7 @@ impl<'a> Listed<'a> {
         if let Some(meaning) = &mut self.meaning
             && meaning.is_misled
         {
-            meaning.rows.push((id, Some(entry)));
+            meaning.used.push((id, entry));
             return Some(());
         }
         if id.obj_number > budget.number {
@@ -2125,85 +2105,50 @@ impl<'a> Listed<'a> {
     }
 
     /// Lists the rows of a subsection that misleads: one that is off by itself is of the object it
-    /// leads to, the others are as far off as most of those. Without such a shift they stay open.
+    /// leads to, the others are as far off as most of those. Without such a shift nobody knows what
+    /// they are meant for.
     fn end_subsection(&mut self, budget: &mut Budget) -> Option<()> {
         let Some(mut meaning) = self.meaning.take_if(|meaning| meaning.is_misled) else {
             return Some(());
         };
-        let common = meaning.shift();
-        let mut rows = core::mem::take(&mut meaning.rows);
-        let mut free = vec![];
-        let mut listed = Some(());
-        rows.retain(|row| {
-            let (id, entry) = *row;
-            let own = meaning.meant_by(*row);
-            if let Some(own) = own
-                && meaning.shifts.len() <= Self::MAX_SHIFTS + 1
-            {
-                meaning.shifts.insert(distance(id, own));
-            }
-            let is_packed = entry.is_some_and(|entry| entry.packed().is_some());
-            let meant = match common {
-                Some(_) if is_packed => Some(id),
-                Some(shift) => own.or_else(|| moved(id, shift)),
-                None if own.is_some() => own,
-                // The head of the free rows is no object.
-                None => return id.obj_number != 0,
-            };
-            if let Some(id) = meant.filter(|id| id.obj_number <= budget.number) {
-                match entry {
-                    Some(entry) if listed.is_some() => listed = self.add(id, entry, budget),
-                    Some(_) => {}
-                    None => free.push(id.obj_number),
-                }
-            }
-            false
-        });
-        for number in free {
-            self.add_none(number, budget);
-        }
-        match meaning.open.is_empty() {
-            true => meaning.open = rows,
-            false => meaning.open.append(&mut rows),
-        }
-        self.meaning = Some(meaning);
-        listed
-    }
-
-    /// Puts what the open rows of a section may be meant for in doubt: their own numbers, and those
-    /// moved by each shift that is seen in the section. Returns whether older sections count: with
-    /// too many shifts every number may be meant.
-    fn end_section(&mut self, budget: &mut Budget) -> Option<bool> {
-        let Some(mut meaning) = self.meaning.take() else {
-            return Some(true);
+        let shift = meaning.shift();
+        let highest = budget.number;
+        let moved = |number: u32| {
+            let number = u32::try_from(i64::from(number) + shift?).ok();
+            number.filter(|number| *number <= highest)
         };
-        let open = core::mem::take(&mut meaning.open);
-        let mut shifts = core::mem::take(&mut meaning.shifts);
-        shifts.remove(&0);
-        let is_pattern = open.is_empty() || shifts.len() <= Self::MAX_SHIFTS;
-        if !open.is_empty() {
-            let doubt = meaning.doubt.get_or_insert_default();
-            for (id, entry) in &open {
-                if let Some(entry) = entry
-                    && id.obj_number <= budget.number
-                    && !self.numbers.contains(id.obj_number)
-                {
-                    self.add(*id, *entry, budget)?;
-                    doubt.insert(id.obj_number);
+        for (id, entry) in core::mem::take(&mut meaning.used) {
+            let number = id.obj_number;
+            let is_packed = entry.packed().is_some();
+            if let Some(own) = meaning.meant_by(id, entry) {
+                if own.obj_number <= highest {
+                    self.add(own, entry, budget)?;
                 }
+            } else if shift.is_none() {
+                // The head of the free rows is no object.
+                meaning.is_open |= number != 0;
+                if is_packed && number <= highest && !self.numbers.contains(number) {
+                    self.add(id, entry, budget)?;
+                    self.numbers.remove(number);
+                }
+            } else if let Some(number) = if is_packed {
+                Some(number)
+            } else {
+                moved(number)
+            } && number <= highest
+            {
+                let id = ObjectIdentifier::new(number, id.gen_number);
+                self.add(id, entry, budget)?;
             }
-            shifts.insert(0);
-            for (id, _) in open.iter().filter(|_| is_pattern) {
-                let numbers = shifts.iter().filter_map(|shift| moved(*id, *shift));
-                for id in numbers.filter(|id| id.obj_number <= budget.number) {
-                    if self.numbers.insert(id.obj_number) {
-                        doubt.insert(id.obj_number);
-                    }
-                }
+        }
+        for number in core::mem::take(&mut meaning.free) {
+            match moved(number) {
+                Some(number) => self.add_none(number, budget),
+                None => meaning.is_open |= shift.is_none() && number != 0,
             }
         }
         self.meaning = Some(meaning);
-        Some(is_pattern)
+        Some(())
     }
 }
 
@@ -2247,7 +2192,11 @@ fn populate_xref_chain<'a>(
             Some(stream) => listed.add_hybrid(data, start, stream, budget)?,
             None => listed.add_section(data, start, budget)?,
         }
-        if !listed.end_section(budget)? {
+        if listed
+            .meaning
+            .as_ref()
+            .is_some_and(|meaning| meaning.is_open)
+        {
             break;
         }
     }
@@ -4567,7 +4516,7 @@ mod tests {
             ("past the header", 6, six + 3, [row(five), copy_at(six)]),
             ("to another object", 6, four, [row(five), copy_at(six)]),
             // It may be another object that is freed.
-            ("to the next object", 5, six, [copy_at(five), copy_at(six)]),
+            ("to the next object", 5, six, [doubted(five), copy_at(six)]),
         ] {
             let mut pdf = pdf.clone();
             let more = format!("/Prev {oldest}");
@@ -4575,13 +4524,12 @@ mod tests {
             let newest = put_rows(&mut pdf, &rows, 1, &more);
             let xref = opened(pdf, newest);
             let is_known = number == 6;
-            let freed = if is_known {
-                Found::Nothing
-            } else {
-                doubted(twelve)
+            let (four, freed) = match is_known {
+                true => (row(four), Found::Nothing),
+                false => (doubted(four), doubted(twelve)),
             };
             let [five, six] = expected;
-            let expected = [(4, row(four)), (5, five), (6, six), (12, freed)];
+            let expected = [(4, four), (5, five), (6, six), (12, freed)];
             assert_finds(&xref, &expected, name);
             assert_eq!(numbers(&xref, [5, 6]), [Some(5), Some(61)], "{name}");
             assert!(!xref.may_have_lost(id(12)), "{name}");
@@ -4626,11 +4574,11 @@ mod tests {
         let rows: [(_, &[_]); 1] = [(5, &[Some(eight), None, Some(six)])];
         let newest = put_rows(&mut pdf, &rows, 1, &more);
         let expected = [
-            (4, row(old(4))),
+            (4, doubted(old(4))),
             (5, doubted(old(5))),
             (6, copy_at(six)),
             (8, copy_at(eight)),
-            (23, row(old(23))),
+            (23, doubted(old(23))),
             (30, doubted(pdf_find(&pdf, "30 0 obj"))),
             (31, Found::Nothing),
         ];
@@ -4642,25 +4590,14 @@ mod tests {
     }
 
     #[test]
-    fn a_row_without_a_known_shift_puts_what_it_may_mean_in_doubt() {
+    fn a_row_without_a_known_shift_puts_what_older_tables_list_in_doubt() {
         let (mut pdf, mut entries) = start();
-        let more = [5, 6, 7, 11, 12, 13, 14, 15, 20, 21, 40];
+        let more = [5, 6, 7, 11, 12, 13, 14, 15, 20, 21];
         entries.extend(more.map(|number| put(&mut pdf, number, number)));
         let oldest = put_table(&mut pdf, &entries, "");
         let old = |number: usize| entries.iter().find(|(n, _)| *n == number).unwrap().1;
-        let [six, seven] = [6, 7].map(|number| put(&mut pdf, number, number * 10).1);
-        let shifted = [Some(six), Some(seven)];
-        let check = |name: &str,
-                     mut pdf: Vec<u8>,
-                     rows: &[(usize, &[Option<usize>])],
-                     newer: Option<usize>,
-                     expected: &[(u32, Found)]| {
-            let rows = [&[(5, &shifted[..])], rows].concat();
-            let mut newest = put_rows(&mut pdf, &rows, 1, &format!("/Prev {oldest}"));
-            if let Some(number) = newer {
-                let row = [(number, old(number))];
-                newest = put_table(&mut pdf, &row, &format!("/Prev {newest}"));
-            }
+        let [six, seven, twenty] = [6, 7, 20].map(|n| put(&mut pdf, n, n * 10).1);
+        let check = |name: &str, pdf: Vec<u8>, newest, expected: &[(u32, Found)]| {
             let xref = opened(pdf, newest);
             assert_finds(&xref, expected, name);
             let places = xref.object_places().unwrap();
@@ -4669,83 +4606,60 @@ mod tests {
                     assert!(places.contains(&(id(*number), *place)), "{name}, {number}");
                 }
             }
+            xref
+        };
+        let more = format!("/Prev {oldest}");
+        // Written as 5 and 6.
+        let shifted = [Some(six), Some(seven)];
+        let beside = |rows: (usize, &[Option<usize>])| {
+            let mut pdf = pdf.clone();
+            let newest = put_rows(&mut pdf, &[(5, &shifted), rows], 1, &more);
+            (pdf, newest)
         };
 
-        let free = &[None][..];
-        let around = [
-            (11, row(old(11))),
-            (12, doubted(old(12))),
-            (13, doubted(old(13))),
-            (14, row(old(14))),
-        ];
-        check("free", pdf.clone(), &[(12, free)], None, &around);
+        for (name, rows) in [
+            ("free", &[None][..]),
+            ("past a header", &[Some(old(12) + 3), None]),
+        ] {
+            let (pdf, newest) = beside((12, rows));
+            let doubted = [1, 4, 5, 11, 12, 13, 14, 15].map(|n| (n as u32, doubted(old(n))));
+            let new = [(6, copy_at(six)), (7, copy_at(seven)), (99, Found::Nothing)];
+            let xref = check(name, pdf, newest, &[&doubted[..], &new].concat());
+            let values = [4, 5, 6, 7, 11, 12, 13].map(|number| xref.get::<u32>(id(number)));
+            assert_eq!(values, [40, 5, 60, 70, 11, 12, 13].map(Some), "{name}");
+        }
 
-        let past = &[Some(old(12) + 3), None];
-        let expected = [
-            (12, doubted(old(12))),
-            (13, doubted(old(13))),
-            (14, doubted(old(14))),
-            (15, row(old(15))),
-        ];
-        check("past a header", pdf.clone(), &[(12, past)], None, &expected);
+        let (head, newest) = beside((0, &[None]));
+        let expected = [1, 4, 11, 12, 21].map(|number| (number as u32, row(old(number))));
+        check("the head of the free rows", head, newest, &expected);
 
-        let expected = [1, 4, 11, 12, 40].map(|number| (number as u32, row(old(number))));
-        check(
-            "the head of the list",
-            pdf.clone(),
-            &[(0, free)],
-            None,
-            &expected,
-        );
-
-        let mut with_twenty = pdf.clone();
-        let (_, twenty) = put(&mut with_twenty, 20, 200);
+        let (other, newest) = beside((20, &[Some(old(4))]));
         let expected = [
             (20, doubted(twenty)),
             (21, doubted(old(21))),
-            (4, row(old(4))),
+            (4, doubted(old(4))),
         ];
-        let rows = &[Some(old(4))];
-        check(
-            "at another object",
-            with_twenty,
-            &[(20, rows)],
-            None,
-            &expected,
-        );
+        check("at another object", other, newest, &expected);
 
-        let mut with_thirteen = pdf.clone();
-        let (_, thirteen) = put(&mut with_thirteen, 13, 130);
-        let expected = [(12, doubted(old(12))), (13, row(thirteen))];
-        for rows in [
-            [(12, free), (13, &[Some(thirteen)])],
-            [(13, &[Some(thirteen)]), (12, free)],
-        ] {
-            let pdf = with_thirteen.clone();
-            check("beside a right row", pdf, &rows, None, &expected);
-        }
+        let mut packed = pdf.clone();
+        let (_, stream) = put(&mut packed, 30, members(&[(12, "120")]));
+        let newest = packed.len();
+        let plain = |at: usize| [1, (at >> 8) as u8, at as u8, 0];
+        let rows = [plain(six), plain(seven), plain(stream), [2, 0, 30, 0]].concat();
+        let dict = format!("/W [1 2 1] /Index [5 2 30 1 12 1] {more}");
+        packed.extend(section(&dict, &rows));
+        let place = ObjectPlace::Packed {
+            stream: 30,
+            index: 0,
+        };
+        let expected = [(12, Found::Row(place)), (13, doubted(old(13)))];
+        let xref = check("packed", packed, newest, &expected);
+        assert_eq!(numbers(&xref, [12]), [Some(120)]);
 
+        let (mut newer, second) = beside((12, &[None]));
+        let newest = put_table(&mut newer, &[(13, old(13))], &format!("/Prev {second}"));
         let expected = [(12, doubted(old(12))), (13, row(old(13)))];
-        let rows = [(12, free)];
-        check(
-            "under a newer section",
-            pdf.clone(),
-            &rows,
-            Some(13),
-            &expected,
-        );
-
-        let mut without_pattern = pdf.clone();
-        let rows: Vec<_> = (0..9)
-            .map(|index| {
-                let (_, at) = put(&mut without_pattern, 60 + 2 * index, index);
-                (50 + index, [Some(at)])
-            })
-            .collect();
-        let rows = rows.iter().map(|(number, row)| (*number, &row[..]));
-        let rows: Vec<_> = rows.chain([(12, free)]).collect();
-        let expected = [(12, doubted(old(12))), (40, doubted(old(40)))];
-        check("nine shifts", without_pattern, &rows, None, &expected);
+        check("under a newer section", newer, newest, &expected);
     }
 
     #[test]
