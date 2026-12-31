@@ -1038,14 +1038,14 @@ impl XRef {
     /// What the file has of the object, and the object if it can be read. The answer is the same
     /// whatever was read before.
     pub fn look_up(&self, id: ObjectIdentifier) -> (Found, Option<Object<'_>>) {
-        let answer = self.look(id, &ReaderContext::new(self, false));
-        (self.found(&answer), answer.object)
+        let (found, object) = self.look(id, &ReaderContext::new(self, false));
+        (self.placed(found), object)
     }
 
     /// What the file has of the object.
     pub fn find(&self, id: ObjectIdentifier) -> Found {
         // A type that takes no time to read if there is much to it.
-        self.found(&self.look::<Null>(id, &ReaderContext::new(self, false)))
+        self.placed(self.look::<Null>(id, &ReaderContext::new(self, false)).0)
     }
 
     /// Whether the file was opened by its table, no part of that misleads, and every row leads to its
@@ -1071,7 +1071,7 @@ impl XRef {
     /// its bytes could be the rest of an array in this one.
     pub fn packed_object_data(&self, id: ObjectIdentifier) -> Option<&[u8]> {
         let ctx = ReaderContext::new(self, false);
-        let (stream, index) = self.look::<Null>(id, &ctx).entry?.packed()?;
+        let (stream, index) = self.look::<Null>(id, &ctx).0.place()?.packed()?;
         let stream = self.object_stream(stream)?;
         (stream.obj_number(index)? == id.obj_number).then(|| stream.member_data(index))?
     }
@@ -1116,12 +1116,12 @@ impl XRef {
                     places.push((*id, place(*entry)));
                     continue;
                 }
-                let answer = self.look::<Null>(*id, &ctx);
-                let newest = match answer.kind {
-                    Kind::Scanned { .. } => self.copies()?.newest(*id),
+                let (found, _) = self.look::<Null>(*id, &ctx);
+                let newest = match found {
+                    Found::Scanned { .. } => self.copies()?.newest(*id),
                     _ => None,
                 };
-                if let Some(entry) = newest.or(answer.entry) {
+                if let Some(entry) = newest.or(found.place()) {
                     places.push((*id, place(entry)));
                 }
             }
@@ -1176,24 +1176,27 @@ impl XRef {
         }
     }
 
-    fn found<T>(&self, answer: &Answer<T>) -> Found {
-        let place = answer.entry.map(|entry| match entry {
+    fn placed(&self, found: Found<EntryType>) -> Found {
+        let place = |entry| match entry {
             EntryType::Normal(offset) => ObjectPlace::Offset(offset),
             EntryType::ObjStream(stream, index) => ObjectPlace::Packed { stream, index },
             EntryType::StreamCopy(offset, index) => match self.number_of_stream(offset) {
                 Some(stream) => ObjectPlace::Packed { stream, index },
                 None => ObjectPlace::Replaced,
             },
-        });
-        match (answer.kind, place) {
-            (Kind::Row, Some(place)) => Found::Row(place),
-            (Kind::Misnumbered, Some(place)) => Found::Misnumbered(place),
-            (Kind::Scanned { newer_unread }, Some(place)) => Found::Scanned {
-                place,
+        };
+        match found {
+            Found::Row(entry) => Found::Row(place(entry)),
+            Found::Misnumbered(entry) => Found::Misnumbered(place(entry)),
+            Found::Scanned {
+                place: entry,
+                newer_unread,
+            } => Found::Scanned {
+                place: place(entry),
                 newer_unread,
             },
-            (Kind::Lost, place) => Found::Lost(place),
-            (_, _) => Found::Nothing,
+            Found::Nothing => Found::Nothing,
+            Found::Lost(entry) => Found::Lost(entry.map(place)),
         }
     }
 
@@ -1203,20 +1206,25 @@ impl XRef {
             return None;
         };
         let id = header_at(repr.data.get().as_ref(), offset).filter(|id| id.gen_number == 0)?;
-        let answer = self.look::<Stream<'_>>(id, &ReaderContext::new(self, false));
-        (answer.entry == Some(EntryType::Normal(offset))).then_some(id.obj_number)
+        let (found, _) = self.look::<Stream<'_>>(id, &ReaderContext::new(self, false));
+        (found.place() == Some(EntryType::Normal(offset))).then_some(id.obj_number)
     }
 
-    fn look<'a, T>(&'a self, id: ObjectIdentifier, ctx: &ReaderContext<'a>) -> Answer<T>
+    /// The object is `None` if it can't be read, or is of another type.
+    fn look<'a, T>(
+        &'a self,
+        id: ObjectIdentifier,
+        ctx: &ReaderContext<'a>,
+    ) -> (Found<EntryType>, Option<T>)
     where
         T: ObjectLike<'a>,
     {
         let Inner::Some(repr) = &self.0 else {
-            return Answer::none(Kind::Nothing);
+            return (Found::Nothing, None);
         };
         // It is read to read itself.
         if ctx.parent_chain_contains(&id) {
-            return Answer::none(Kind::Lost);
+            return (Found::Lost(None), None);
         }
         let (table, data) = (&repr.table, repr.data.get().as_ref());
         if table.by_scan {
@@ -1233,17 +1241,15 @@ impl XRef {
             {
                 if let Some(read) = self.read_at(id, entry, ctx) {
                     let is_written = table.rows.get(&id) == Some(&entry);
-                    let kind = match read.newer_unread || !is_written {
-                        true => Kind::Scanned {
-                            newer_unread: read.newer_unread,
+                    let newer_unread = read.newer_unread;
+                    let found = match newer_unread || !is_written {
+                        true => Found::Scanned {
+                            place: entry,
+                            newer_unread,
                         },
-                        false => Kind::Row,
+                        false => Found::Row(entry),
                     };
-                    return Answer {
-                        kind,
-                        entry: Some(entry),
-                        object: read.object,
-                    };
+                    return (found, read.object);
                 }
                 failed = Some(entry);
             }
@@ -1262,7 +1268,7 @@ impl XRef {
             None if meant.is_some_and(|meant| meant.is_in_doubt(id.obj_number)) => {
                 self.look_in_copies(id, true, ctx)
             }
-            None => Answer::none(Kind::Nothing),
+            None => (Found::Nothing, None),
         }
     }
 
@@ -1272,12 +1278,12 @@ impl XRef {
         id: ObjectIdentifier,
         doubted: bool,
         ctx: &ReaderContext<'a>,
-    ) -> Answer<T>
+    ) -> (Found<EntryType>, Option<T>)
     where
         T: ObjectLike<'a>,
     {
         let Some(copies) = self.copies() else {
-            return Answer::none(Kind::Nothing);
+            return (Found::Nothing, None);
         };
         let mut newer_unread = doubted;
         for copy in copies.of(id).rev() {
@@ -1291,21 +1297,17 @@ impl XRef {
                 newer_unread |= read.newer_unread
                     || copies.is_swallowed_after(id, copy.offset)
                     || copies.may_be_unread_after(id.gen_number, Some(copy.offset));
-                return Answer {
-                    kind: Kind::Scanned { newer_unread },
-                    entry: Some(entry),
-                    object: read.object,
+                let found = Found::Scanned {
+                    place: entry,
+                    newer_unread,
                 };
+                return (found, read.object);
             }
             newer_unread = true;
         }
         match copies.newest(id) {
-            Some(newest) => Answer {
-                entry: Some(newest),
-                ..Answer::none(Kind::Lost)
-            },
-            None if copies.may_be_unread_after(id.gen_number, None) => Answer::none(Kind::Lost),
-            None => Answer::none(Kind::Nothing),
+            None if !copies.may_be_unread_after(id.gen_number, None) => (Found::Nothing, None),
+            newest => (Found::Lost(newest), None),
         }
     }
 
@@ -1316,19 +1318,17 @@ impl XRef {
         entry: EntryType,
         meant: Option<&Meant>,
         ctx: &ReaderContext<'a>,
-    ) -> Answer<T>
+    ) -> (Found<EntryType>, Option<T>)
     where
         T: ObjectLike<'a>,
     {
-        let answer = self.look_in_copies(id, false, ctx);
-        let (Inner::Some(repr), None, Some(copies)) = (&self.0, answer.entry, self.copies()) else {
-            return answer;
+        let (found, object) = self.look_in_copies(id, false, ctx);
+        let (Inner::Some(repr), None, Some(copies)) = (&self.0, found.place(), self.copies())
+        else {
+            return (found, object);
         };
         let (table, data) = (&repr.table, repr.data.get().as_ref());
-        let lost = Answer {
-            entry: Some(entry),
-            ..Answer::none(Kind::Lost)
-        };
+        let lost = (Found::Lost(Some(entry)), None);
         let EntryType::Normal(at) = entry else {
             return lost;
         };
@@ -1344,11 +1344,7 @@ impl XRef {
                 && (!ctx.plain_only() || matches!(own, EntryType::Normal(_)))
                 && self.is_misnumbered(at, header, own)
             {
-                return Answer {
-                    kind: Kind::Misnumbered,
-                    entry: Some(entry),
-                    object: self.read_plain(at, ctx),
-                };
+                return (Found::Misnumbered(entry), self.read_plain(at, ctx));
             }
             return lost;
         }
@@ -1357,7 +1353,7 @@ impl XRef {
             || copies.has_number(id.obj_number)
             || !copies.unread_streams.is_empty();
         match leads_nowhere && !may_have_copy {
-            true => answer,
+            true => (Found::Nothing, None),
             false => lost,
         }
     }
@@ -1450,9 +1446,16 @@ impl XRef {
             let ctx = ReaderContext::of_object_stream(self);
             let (stream, newer_unread) = match key {
                 ObjectStreamKey::Number(number) => {
-                    let answer = self.look::<Stream<'_>>(ObjectIdentifier::new(number, 0), &ctx);
-                    let newer_unread = matches!(answer.kind, Kind::Scanned { newer_unread: true });
-                    (answer.object?, newer_unread)
+                    let id = ObjectIdentifier::new(number, 0);
+                    let (found, stream) = self.look::<Stream<'_>>(id, &ctx);
+                    let is_older = matches!(
+                        found,
+                        Found::Scanned {
+                            newer_unread: true,
+                            ..
+                        }
+                    );
+                    (stream?, is_older)
                 }
                 ObjectStreamKey::Offset(offset) => {
                     let id = header_at(repr.data.get().as_ref(), offset)?;
@@ -1515,7 +1518,7 @@ impl XRef {
     where
         T: ObjectLike<'a>,
     {
-        self.look::<T>(id, ctx).object
+        self.look(id, ctx).1
     }
 }
 
@@ -1537,15 +1540,15 @@ pub(crate) fn find_last_xref_pos(data: &[u8]) -> Option<usize> {
 
 /// What a file has of an object.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Found {
+pub enum Found<Place = ObjectPlace> {
     /// The object that its row in the table leads to.
-    Row(ObjectPlace),
+    Row(Place),
     /// A sound object with another number, as its row leads to that.
-    Misnumbered(ObjectPlace),
+    Misnumbered(Place),
     /// The newest copy that can be read, as its row leads elsewhere or the table can't be read.
     Scanned {
         /// Where the copy is.
-        place: ObjectPlace,
+        place: Place,
         /// Whether a newer copy can't be read, or may be in an object stream that can't be.
         newer_unread: bool,
     },
@@ -1553,7 +1556,19 @@ pub enum Found {
     Nothing,
     /// An object that can't be read, or that may be in an object stream that can't be, and where
     /// it is if that is known.
-    Lost(Option<ObjectPlace>),
+    Lost(Option<Place>),
+}
+
+impl<Place> Found<Place> {
+    fn place(self) -> Option<Place> {
+        match self {
+            Self::Row(place) | Self::Misnumbered(place) | Self::Scanned { place, .. } => {
+                Some(place)
+            }
+            Self::Nothing => None,
+            Self::Lost(place) => place,
+        }
+    }
 }
 
 /// Where an object is in the file.
@@ -1711,33 +1726,6 @@ impl Meant {
         (self.doubt.as_ref())
             .is_some_and(|doubted| doubted.contains(number) || !self.listed.contains(number))
     }
-}
-
-/// What [`Found`] is made of.
-struct Answer<T> {
-    kind: Kind,
-    entry: Option<EntryType>,
-    /// `None` if it can't be read, or is of another type.
-    object: Option<T>,
-}
-
-impl<T> Answer<T> {
-    fn none(kind: Kind) -> Self {
-        Self {
-            kind,
-            entry: None,
-            object: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Kind {
-    Row,
-    Misnumbered,
-    Scanned { newer_unread: bool },
-    Nothing,
-    Lost,
 }
 
 /// An object that can be read.
@@ -3569,10 +3557,7 @@ mod tests {
         let (_, at) = put(&mut pdf, 5, members(&[(5, "50")]));
         let plain = |(number, at)| (number as u32, EntryType::Normal(at));
         let rows = entries.into_iter().map(plain);
-        let rows = rows.chain([
-            (5, EntryType::ObjStream(7, 0)),
-            (7, EntryType::Normal(at)),
-        ]);
+        let rows = rows.chain([(5, EntryType::ObjStream(7, 0)), (7, EntryType::Normal(at))]);
         let lost = Found::Lost(Some(ObjectPlace::Offset(at)));
         assert_eq!(with_rows(pdf, rows).find(id(7)), lost);
     }
