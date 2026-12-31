@@ -777,7 +777,7 @@ struct Copies {
     /// Sorted by identifier, then in file order.
     by_id: Vec<u32>,
     unread_streams: Vec<usize>,
-    /// Where an object without a copy may be that nobody can read.
+    /// The last header of an object that another ran over.
     swallowed: BTreeMap<ObjectIdentifier, usize>,
 }
 
@@ -821,17 +821,28 @@ impl Copies {
         rest[..len].iter().map(|index| self.at(*index))
     }
 
+    /// The objects that the file has a copy or a header of.
     fn ids(&self) -> impl Iterator<Item = ObjectIdentifier> {
         let same = |a: &u32, b: &u32| self.at(*a).id == self.at(*b).id;
+        let swallowed = self.swallowed.keys().copied();
         self.by_id
             .chunk_by(same)
             .map(|copies| self.at(copies[0]).id)
+            .chain(swallowed.filter(|id| self.of(*id).next().is_none()))
     }
 
-    /// The headers of objects without a copy that are in the text of another object.
-    fn swallowed(&self) -> impl Iterator<Item = (ObjectIdentifier, usize)> {
-        let swallowed = self.swallowed.iter().map(|(id, offset)| (*id, *offset));
-        swallowed.filter(|(id, _)| self.of(*id).next().is_none())
+    /// Where the newest copy of an object is, whether or not it can be read.
+    fn newest(&self, id: ObjectIdentifier) -> Option<EntryType> {
+        let copy = self.of(id).next_back();
+        let offset = copy.map(|copy| copy.offset);
+        match self.swallowed.get(&id) {
+            Some(at) if Some(*at) > offset => Some(EntryType::Normal(*at)),
+            _ => copy.map(Copy::entry),
+        }
+    }
+
+    fn is_swallowed_after(&self, id: ObjectIdentifier, offset: usize) -> bool {
+        self.swallowed.get(&id).is_some_and(|at| *at > offset)
     }
 
     fn has_number(&self, number: u32) -> bool {
@@ -1114,8 +1125,14 @@ impl XRef {
                     places.push((*id, place(*entry)));
                     continue;
                 }
-                let answer = self.look::<Null>(*id, &ctx);
-                if let Some(entry) = answer.and_then(|answer| answer.entry) {
+                let Some(answer) = self.look::<Null>(*id, &ctx) else {
+                    continue;
+                };
+                let newest = match answer.kind {
+                    Kind::Scanned { .. } => self.copies()?.newest(*id),
+                    _ => None,
+                };
+                if let Some(entry) = newest.or(answer.entry) {
                     places.push((*id, place(entry)));
                 }
             }
@@ -1125,18 +1142,12 @@ impl XRef {
             if !copies.unread_streams.is_empty() {
                 return None;
             }
-            let newest = copies.ids().filter_map(|id| {
-                let newest = copies.of(id).next_back()?;
-                Some((id, newest.entry()))
-            });
-            let swallowed = copies.swallowed();
-            let swallowed = swallowed.map(|(id, offset)| (id, EntryType::Normal(offset)));
-            for (id, entry) in newest.chain(swallowed) {
+            for id in copies.ids() {
                 let is_listed = meant.is_some_and(|meant| {
                     rows.contains_key(&id) || !meant.is_in_doubt(id.obj_number)
                 });
-                if !is_listed {
-                    places.push((id, place(entry)));
+                if !is_listed && let Some(newest) = copies.newest(id) {
+                    places.push((id, place(newest)));
                 }
             }
         }
@@ -1293,7 +1304,7 @@ impl XRef {
         let Some(copies) = self.copies() else {
             return Some(Answer::none(Kind::Nothing));
         };
-        let mut unread = None;
+        let mut newer_unread = doubted;
         for copy in copies.of(id).rev() {
             if plain && copy.packed.is_some() {
                 continue;
@@ -1302,9 +1313,8 @@ impl XRef {
             if copy.readable
                 && let Some(read) = self.read_at(id, entry, ctx)?
             {
-                let newer_unread = doubted
-                    || unread.is_some()
-                    || read.newer_unread
+                newer_unread |= read.newer_unread
+                    || copies.is_swallowed_after(id, copy.offset)
                     || copies.may_be_unread_after(id.gen_number, Some(copy.offset));
                 return Some(Answer {
                     kind: Kind::Scanned { newer_unread },
@@ -1312,13 +1322,11 @@ impl XRef {
                     object: read.object,
                 });
             }
-            unread.get_or_insert(entry);
+            newer_unread = true;
         }
-        let swallowed = copies.swallowed.get(&id);
-        let unread = unread.or(swallowed.map(|offset| EntryType::Normal(*offset)));
-        Some(match unread {
-            Some(_) => Answer {
-                entry: unread,
+        Some(match copies.newest(id) {
+            Some(newest) => Answer {
+                entry: Some(newest),
                 ..Answer::none(Kind::Lost)
             },
             None if copies.may_be_unread_after(id.gen_number, None) => Answer::none(Kind::Lost),
@@ -1521,9 +1529,10 @@ impl XRef {
                     let stream = self.read_plain::<Stream<'_>>(offset, ctx)?;
                     let copies = self.copies()?;
                     Some(ObjectStream {
-                        newer_unread: (copies.of(header?).rev())
-                            .take_while(|copy| copy.offset > offset)
-                            .any(|copy| !copy.readable),
+                        newer_unread: copies.is_swallowed_after(header?, offset)
+                            || (copies.of(header?).rev())
+                                .take_while(|copy| copy.offset > offset)
+                                .any(|copy| !copy.readable),
                         ..ObjectStream::new(&stream)?
                     })
                 }),
@@ -3307,6 +3316,7 @@ mod tests {
     fn a_scan_tells_of_an_object_that_an_unclosed_string_ran_over() {
         let hidden = "5 0 obj\n55\nendobj\n6 0 obj\n(6)\nendobj\n";
         let copy = "5 0 obj\n56\nendobj\n";
+        let packed = packed_copy(5, "56");
         let length = hidden.len() + 1;
         for (name, objects, is_lost) in [
             (
@@ -3330,28 +3340,43 @@ mod tests {
                 false,
             ),
         ] {
-            for has_copy in [false, true] {
-                let copy = if has_copy { copy } else { "" };
-                let objects = format!("{SCAN_HEAD}{copy}{objects}");
-                let pdf = scanned(&objects);
-                let xref = pdf.xref();
-                let at = |header| pdf_find(pdf.data().as_ref(), header);
+            for (before, after) in [("", ""), (copy, ""), (&packed, ""), ("", copy)] {
+                let name = format!("{name} between {before:?} and {after:?}");
+                let pdf = scanned(&format!("{SCAN_HEAD}{before}{objects}{after}"));
+                let (xref, data) = (pdf.xref(), pdf.data().as_ref());
                 assert!(xref.get::<Object<'_>>(id(4)).is_some(), "{name}");
-                let six = ObjectPlace::Offset(at("6 0 obj"));
-                let lost = match is_lost {
-                    true => Found::Lost(Some(six)),
-                    false => Found::Nothing,
-                };
-                assert_eq!(xref.find(id(6)), lost, "{name}");
                 let places = xref.object_places().unwrap();
-                assert_eq!(places.contains(&(id(6), six)), is_lost, "{name}");
-                if has_copy {
-                    assert_eq!(xref.find(id(5)), copy_at(at("5 0 obj")), "{name}");
-                    assert_eq!(
-                        places.iter().filter(|(place, _)| *place == id(5)).count(),
-                        1
-                    );
-                }
+                let place_of = |number| {
+                    let mut places = places.iter().filter(|(listed, _)| *listed == id(number));
+                    let place = places.next().map(|(_, place)| *place);
+                    assert!(places.next().is_none(), "{name}");
+                    place
+                };
+                let hidden = |text| is_lost.then(|| ObjectPlace::Offset(pdf_find(data, text)));
+                let lost = |place: Option<_>| match place {
+                    Some(place) => Found::Lost(Some(place)),
+                    None => Found::Nothing,
+                };
+
+                let six = hidden("6 0 obj");
+                assert_eq!(xref.find(id(6)), lost(six), "{name}");
+                assert_eq!(place_of(6), six, "{name}");
+
+                let five = hidden("5 0 obj\n55");
+                let read = match before == packed {
+                    true => Some(ObjectPlace::Packed {
+                        stream: 9,
+                        index: 0,
+                    }),
+                    false => find_needle(data, b"5 0 obj\n56").map(ObjectPlace::Offset),
+                };
+                let is_older = after.is_empty() && five.is_some();
+                let expected = read.map_or(lost(five), |place| Found::Scanned {
+                    place,
+                    newer_unread: is_older,
+                });
+                assert_eq!(xref.find(id(5)), expected, "{name}");
+                assert_eq!(place_of(5), if is_older { five } else { read }, "{name}");
             }
         }
     }
@@ -4493,6 +4518,9 @@ mod tests {
             assert_eq!(found, expected, "{name}");
             assert_eq!(object.is_some(), place.is_some(), "{name}");
             assert_eq!(xref.may_have_lost(id(5)), place.is_none(), "{name}");
+            let newest = copies.iter().rposition(|(number, _)| *number == 5).unwrap();
+            let newest = (id(5), ObjectPlace::Offset(places[newest]));
+            assert!(xref.object_places().unwrap().contains(&newest), "{name}");
         }
     }
 
