@@ -26,7 +26,7 @@ use crate::util::{find_needle, findr_needle};
 use crate::{PdfData, object};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Deref, Range};
@@ -202,10 +202,13 @@ struct Copy {
     packed: Option<u32>,
     in_doubt: bool,
     doubt_span: bool,
+    /// Whether it is known where it ends.
+    has_end: bool,
 }
 
 #[derive(Clone, Copy)]
 struct StreamTail {
+    start: usize,
     latest_end: usize,
     confirmed: bool,
     filtered: bool,
@@ -214,6 +217,13 @@ struct StreamTail {
 struct ReadPlain {
     past: usize,
     stream: Option<StreamTail>,
+}
+
+impl ReadPlain {
+    /// Where its data starts, or else its end.
+    fn text(&self) -> usize {
+        self.stream.map_or(self.past, |stream| stream.start)
+    }
 }
 
 fn stream_filtered(dict: &Dict<'_>) -> bool {
@@ -240,6 +250,19 @@ fn extend_past(data: &[u8], mut past: usize) -> usize {
 }
 
 impl Copy {
+    fn unread(header: Header, in_doubt: bool) -> Self {
+        Self {
+            id: header.id,
+            offset: header.offset,
+            past: header.offset,
+            readable: false,
+            packed: None,
+            in_doubt,
+            doubt_span: false,
+            has_end: false,
+        }
+    }
+
     fn entry(&self) -> EntryType {
         match self.packed {
             Some(index) => EntryType::StreamCopy(self.offset, index),
@@ -349,6 +372,7 @@ fn stream_tail(
             .is_some_and(|tail| tail.starts_with(b"endstream"))
         {
             return Some(StreamTail {
+                start,
                 latest_end: at + b"endstream".len(),
                 confirmed: true,
                 filtered,
@@ -358,14 +382,16 @@ fn stream_tail(
     let index = ends.partition_point(|end| *end < start);
     let at = *ends.get(index)?;
     Some(StreamTail {
+        start,
         latest_end: at + b"endstream".len(),
         confirmed: false,
         filtered,
     })
 }
 
-/// Every copy in file order, with the ones inside a readable object dropped.
-fn walk(data: &[u8], found: &[Header]) -> Vec<Copy> {
+/// Every copy in file order, with the ones inside a readable object dropped, and apart from them
+/// those in its text: an unclosed string may have run over them.
+fn walk(data: &[u8], found: &[Header]) -> (Vec<Copy>, Vec<Copy>) {
     let mut last: FxHashMap<ObjectIdentifier, usize> = FxHashMap::default();
     let mut headers: FxHashSet<usize> = FxHashSet::default();
     for header in found {
@@ -399,6 +425,7 @@ fn walk(data: &[u8], found: &[Header]) -> Vec<Copy> {
             _ => (extend_past(data, read.past), false),
         };
         let at = copies.len();
+        let has_end = read.stream.is_none_or(|tail| tail.confirmed);
         copies.push(Copy {
             id: header.id,
             offset: header.offset,
@@ -407,6 +434,7 @@ fn walk(data: &[u8], found: &[Header]) -> Vec<Copy> {
             packed: None,
             in_doubt,
             doubt_span,
+            has_end,
         });
         if let Some(tail) = read.stream
             && !tail.confirmed
@@ -416,14 +444,16 @@ fn walk(data: &[u8], found: &[Header]) -> Vec<Copy> {
                 filtered: tail.filtered,
                 stream_index: at,
             });
-            *owned = header.offset;
+            *owned = tail.start;
         } else {
             *owned = past;
         }
     }
 
     let mut copies: Vec<Copy> = vec![];
+    let mut swallowed = vec![];
     let mut owned = 0;
+    let mut text = 0;
     let mut pending: Option<Pending> = None;
     let mut doubt_active = false;
     for &header in found {
@@ -438,6 +468,9 @@ fn walk(data: &[u8], found: &[Header]) -> Vec<Copy> {
             doubt_active = false;
         }
         if offset < owned {
+            if header.is_plain && offset < text {
+                swallowed.push(Copy::unread(header, false));
+            }
             continue;
         }
         if let Some(p) = &pending {
@@ -447,6 +480,7 @@ fn walk(data: &[u8], found: &[Header]) -> Vec<Copy> {
             if p.filtered {
                 match read_plain(data, offset, id, &last, &headers, &ends) {
                     Some(read) => {
+                        text = read.text();
                         copies[p.stream_index].past = offset;
                         owned = offset;
                         pending = None;
@@ -461,42 +495,29 @@ fn walk(data: &[u8], found: &[Header]) -> Vec<Copy> {
                             false,
                         );
                     }
-                    None => copies.push(Copy {
-                        id,
-                        offset,
-                        past: offset,
-                        readable: false,
-                        packed: None,
-                        in_doubt: false,
-                        doubt_span: false,
-                    }),
+                    None => copies.push(Copy::unread(header, false)),
                 }
                 continue;
             }
             doubt_active = true;
         }
         match read_plain(data, offset, id, &last, &headers, &ends) {
-            Some(read) => push_read(
-                &mut copies,
-                &mut owned,
-                &mut pending,
-                data,
-                header,
-                read,
-                doubt_active,
-            ),
-            None => copies.push(Copy {
-                id,
-                offset,
-                past: offset,
-                readable: false,
-                packed: None,
-                in_doubt: doubt_active,
-                doubt_span: false,
-            }),
+            Some(read) => {
+                text = read.text();
+                push_read(
+                    &mut copies,
+                    &mut owned,
+                    &mut pending,
+                    data,
+                    header,
+                    read,
+                    doubt_active,
+                );
+            }
+            None => copies.push(Copy::unread(header, doubt_active)),
         }
     }
-    copies
+    (copies, swallowed)
 }
 
 fn newest_plain(copies: &[Copy]) -> FxHashMap<ObjectIdentifier, usize> {
@@ -508,39 +529,6 @@ fn newest_plain(copies: &[Copy]) -> FxHashMap<ObjectIdentifier, usize> {
         newest.insert(copy.id, copy.offset);
     }
     newest
-}
-
-/// The headers that a walk dropped though they are in no stream: an unclosed string may have run over
-/// their objects.
-fn swallowed(data: &[u8], found: &[Header], walked: &[Copy]) -> Vec<(ObjectIdentifier, usize)> {
-    let mut swallowed = vec![];
-    let mut walked = walked.iter().peekable();
-    let mut owner = None;
-    let mut text = 0;
-    for &Header {
-        id,
-        offset,
-        is_plain,
-    } in found
-    {
-        if let Some(copy) = walked.next_if(|copy| copy.offset == offset) {
-            owner = Some(copy);
-            continue;
-        }
-        if let Some(copy) = owner.take() {
-            text = match read_object::<Stream<'_>>(data, copy.offset, &ReaderContext::dummy()) {
-                Some(stream) => {
-                    let end = stream.dict().data().as_ptr_range().end.addr();
-                    end - data.as_ptr().addr()
-                }
-                None => copy.past,
-            };
-        }
-        if is_plain && offset < text {
-            swallowed.push((id, offset));
-        }
-    }
-    swallowed
 }
 
 fn plain_dict<'a>(
@@ -709,6 +697,7 @@ fn packed_copies(stream_copy: &Copy, stream: &ObjectStream) -> (Vec<Copy>, bool)
             packed: Some(index),
             in_doubt: stream_copy.in_doubt || stream_copy.doubt_span,
             doubt_span: false,
+            has_end: stream_copy.has_end,
         });
     }
     (packed, false)
@@ -795,8 +784,7 @@ impl<'a> Scan<'a> {
     fn of(data: &'a PdfData, password: &[u8]) -> Result<Self, XRefError> {
         let bytes = data.as_ref();
         let headers = candidates(bytes);
-        let plain = walk(bytes, &headers);
-        let swallowed = swallowed(bytes, &headers, &plain).into_iter().collect();
+        let (plain, swallowed) = walk(bytes, &headers);
         let found = trailers(bytes, &plain);
         let newest = newest_plain(&plain);
         let encrypted = found.iter().any(|t| t.dict.contains_key(ENCRYPT));
@@ -892,8 +880,7 @@ impl<'a> Scan<'a> {
             return Err(XRefError::Encryption(error));
         }
 
-        let mut copies = plain.clone();
-        copies.extend(packed.iter().copied());
+        let mut copies = [&plain[..], &swallowed, &packed].concat();
         copies.sort_by_key(|copy| copy.offset);
 
         let unread_streams = plain
@@ -927,7 +914,6 @@ impl<'a> Scan<'a> {
 
         let copies = Copies {
             unread_streams,
-            swallowed,
             ..Copies::new(copies)
         };
         Ok(Self { copies, input })
@@ -950,8 +936,6 @@ struct Copies {
     by_id: Vec<u32>,
     /// Where the object streams that can't be read are, in file order.
     unread_streams: Vec<usize>,
-    /// The last header of an object that another ran over.
-    swallowed: BTreeMap<ObjectIdentifier, usize>,
 }
 
 impl Copies {
@@ -986,14 +970,10 @@ impl Copies {
         rest[..len].iter().map(|index| self.at(*index))
     }
 
-    /// The objects that the file has a copy or a header of.
     fn ids(&self) -> impl Iterator<Item = ObjectIdentifier> {
         let same = |a: &u32, b: &u32| self.at(*a).id == self.at(*b).id;
-        let swallowed = self.swallowed.keys().copied();
-        self.by_id
-            .chunk_by(same)
-            .map(|copies| self.at(copies[0]).id)
-            .chain(swallowed.filter(|id| self.of(*id).next().is_none()))
+        let copies = self.by_id.chunk_by(same);
+        copies.map(|copies| self.at(copies[0]).id)
     }
 
     /// Where the newest copy of an object is, whether or not it can be read. One in doubt counts
@@ -1002,25 +982,12 @@ impl Copies {
         let is_any_certain = self.of(id).any(Copy::is_certain);
         let mut newest_first = self.of(id).rev();
         let copy = newest_first.find(|copy| !copy.in_doubt || !is_any_certain);
-        let offset = copy.map(|copy| copy.offset);
-        match self.swallowed.get(&id) {
-            Some(at) if Some(*at) > offset => Some(EntryType::Normal(*at)),
-            _ => copy.map(Copy::entry),
-        }
-    }
-
-    fn is_swallowed_after(&self, id: ObjectIdentifier, offset: usize) -> bool {
-        self.swallowed.get(&id).is_some_and(|at| *at > offset)
+        copy.map(Copy::entry)
     }
 
     fn has_number(&self, number: u32) -> bool {
-        let start = self
-            .by_id
-            .partition_point(|index| self.at(*index).id.obj_number < number);
-        let first = ObjectIdentifier::new(number, i32::MIN);
-        let last = ObjectIdentifier::new(number, i32::MAX);
-        (self.by_id.get(start)).is_some_and(|index| self.at(*index).id.obj_number == number)
-            || self.swallowed.range(first..=last).next().is_some()
+        let of_index = |index: &u32| self.at(*index).id.obj_number;
+        self.by_id.binary_search_by_key(&number, of_index).is_ok()
     }
 
     /// Whether an object of generation `gen_number` may be in an object stream after `offset` that
@@ -1437,7 +1404,6 @@ impl XRef {
                 && let Some(read) = self.read_at(id, entry, ctx)
             {
                 newer_unread |= read.newer_unread
-                    || copies.is_swallowed_after(id, copy.offset)
                     || copies.may_be_unread_after(id.gen_number, Some(copy.offset));
                 let found = Found::Scanned {
                     place: entry,
@@ -1491,8 +1457,9 @@ impl XRef {
             }
             return lost;
         }
-        let leads_nowhere =
-            at == 0 || at >= data.len() || owner(&copies.in_file_order, at).is_some();
+        let leads_nowhere = at == 0
+            || at >= data.len()
+            || owner(&copies.in_file_order, at).is_some_and(|copy| copy.has_end);
         let may_have_copy = header == Some(id)
             || copies.has_number(id.obj_number)
             || !copies.unread_streams.is_empty();
@@ -1603,8 +1570,7 @@ impl XRef {
                     let id = header_at(repr.data.get().as_ref(), offset)?;
                     let copies = self.copies()?;
                     let mut newer = copies.of(id).rev().take_while(|copy| copy.offset > offset);
-                    let newer_unread =
-                        copies.is_swallowed_after(id, offset) || newer.any(|copy| !copy.readable);
+                    let newer_unread = newer.any(|copy| !copy.readable);
                     let is_led_to =
                         self.look::<Null>(id, &ctx).0.place() == Some(EntryType::Normal(offset));
                     let number = (is_led_to && id.gen_number == 0).then_some(id.obj_number);
@@ -1797,10 +1763,8 @@ impl Table {
 
     /// The row of an object in the rows as they were meant, or else as they are written.
     fn row(&self, meant: Option<&Meant>, id: ObjectIdentifier) -> Option<EntryType> {
-        meant
-            .map_or(&self.rows, |meant| &meant.rows)
-            .get(&id)
-            .copied()
+        let rows = meant.map_or(&self.rows, |meant| &meant.rows);
+        rows.get(&id).copied()
     }
 
     /// Made of the file alone, as an object that is read here could wait for it.
@@ -2276,7 +2240,7 @@ impl<'a> Listed<'a> {
         };
         let shift = meaning.shift();
         let highest = budget.number;
-        let moved = |number: u32| {
+        let moved = |number: u32, shift: Option<i64>| {
             let number = u32::try_from(i64::from(number) + shift?).ok();
             number.filter(|number| *number <= highest)
         };
@@ -2294,18 +2258,15 @@ impl<'a> Listed<'a> {
                     self.add(id, entry, budget)?;
                     self.numbers.remove(number);
                 }
-            } else if let Some(number) = if is_packed {
-                Some(number)
-            } else {
-                moved(number)
-            } && number <= highest
+            } else if let Some(number) =
+                moved(number, shift.map(|by| if is_packed { 0 } else { by }))
             {
                 let id = ObjectIdentifier::new(number, id.gen_number);
                 self.add(id, entry, budget)?;
             }
         }
         for number in core::mem::take(&mut meaning.free) {
-            match moved(number) {
+            match moved(number, shift) {
                 Some(number) => self.add_none(number, budget),
                 None => meaning.is_open |= shift.is_none() && number != 0,
             }
@@ -2739,6 +2700,7 @@ fn parse_metadata(info_dict: &Dict<'_>) -> Metadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::collections::BTreeMap;
     use alloc::format;
     use alloc::string::{String, ToString};
 
@@ -3235,7 +3197,7 @@ mod tests {
             indirect.len() - 1
         );
         let data = objects.as_bytes();
-        let copies = walk(data, &candidates(data));
+        let (copies, _) = walk(data, &candidates(data));
         let kept: Vec<_> = copies
             .iter()
             .map(|copy| (copy.id.obj_number, copy.readable))
@@ -3262,7 +3224,7 @@ mod tests {
     #[test]
     fn a_scan_makes_the_decryptor_before_the_root() {
         let data = std::fs::read("../tests/pdfs/custom/catalog-in-objstm-aes.pdf").unwrap();
-        let copies = walk(&data, &candidates(&data));
+        let (copies, _) = walk(&data, &candidates(&data));
         let found = trailers(&data, &copies);
         let newest = found.last().unwrap();
         assert!(newest.dict.contains_key(ENCRYPT));
@@ -3273,7 +3235,7 @@ mod tests {
         );
 
         let plain = format!("{SCAN_HEAD}trailer\n<< /Size 99 /Root 1 0 R >>\n").into_bytes();
-        let copies = walk(&plain, &candidates(&plain));
+        let (copies, _) = walk(&plain, &candidates(&plain));
         let found = trailers(&plain, &copies);
         assert_eq!(found.len(), 1);
         assert!(
@@ -3286,7 +3248,7 @@ mod tests {
     #[test]
     fn a_scan_unpacks_an_encrypted_object_stream_with_its_decryptor() {
         let data = std::fs::read("../tests/pdfs/custom/catalog-in-objstm-aes.pdf").unwrap();
-        let copies = walk(&data, &candidates(&data));
+        let (copies, _) = walk(&data, &candidates(&data));
         let found = trailers(&data, &copies);
         let decryptor =
             decryptor_for(found.last().unwrap(), &data, &newest_plain(&copies), b"").unwrap();
@@ -3586,6 +3548,68 @@ mod tests {
             "{SCAN_HEAD}6 0 obj\n<< /Length 999 >>\nstream\nJUNK\n             1 0 obj\n<< /Type /Catalog /Pages 99 0 R >>\nendobj\ntrailer\n             << /Root 1 0 R >>\nendstream\nendobj\n"
         ));
         assert_eq!(pdf.pages().len(), 1);
+    }
+
+    #[test]
+    fn a_wrong_stream_length_hides_no_object_from_a_wrong_row() {
+        let object = "5 0 obj\n55\nendobj\n";
+        let text = |filter: &str| {
+            format!("6 0 obj\n<< /Length 999 {filter}>>\nstream\nJUNK\n{object}endstream\nendobj\n")
+        };
+        let string = |filter: &str| {
+            format!(
+                "6 0 obj\n<< /A (a\n{object}) /Length 999 {filter}>>\nstream\nJUNK\nendstream\nendobj\n"
+            )
+        };
+        let nowhere = 1 << 20;
+        for (filter, is_quote) in [("/Filter /FlateDecode ", false), ("", true)] {
+            for (holder, is_in_string) in [(text(filter), false), (string(filter), true)] {
+                for has_older in [false, true] {
+                    let name = format!("{holder}, {has_older}");
+                    let (mut pdf, mut entries) = start();
+                    let older = has_older.then(|| put(&mut pdf, 5, 50).1);
+                    let at = pdf.len() + pdf_find(holder.as_bytes(), object);
+                    pdf.extend(holder.as_bytes());
+                    entries.push((5, nowhere));
+                    let newest = put_table(&mut pdf, &entries, "");
+                    let xref = opened(pdf, newest);
+                    let (found, value) = match older {
+                        Some(older) if is_quote || is_in_string => (doubted(older), Some(50)),
+                        None if is_in_string => (Found::Lost(Some(ObjectPlace::Offset(at))), None),
+                        _ => (copy_at(at), Some(55)),
+                    };
+                    assert_finds(&xref, &[(5, found)], &name);
+                    assert_eq!(xref.get::<u32>(id(5)), value, "{name}");
+                    let places = xref.object_places().unwrap();
+                    let is_certain = is_in_string || !is_quote;
+                    let newest = older.filter(|_| !is_certain).unwrap_or(at);
+                    assert!(
+                        places.contains(&(id(5), ObjectPlace::Offset(newest))),
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_into_a_stream_leads_nowhere_only_if_its_length_is_right() {
+        for filter in ["", "/Filter /FlateDecode "] {
+            for (length, found) in [(15, Some(Found::Nothing)), (999, None)] {
+                let (mut pdf, mut entries) = start();
+                let at = put(
+                    &mut pdf,
+                    6,
+                    format!("<< /Length {length} {filter}>>\nstream\nJUNKJUNKJUNKJUN\nendstream"),
+                );
+                let inside = pdf_find(&pdf, "JUNK") + 4;
+                entries.extend([at, (5, inside)]);
+                let newest = put_table(&mut pdf, &entries, "");
+                let lost = Found::Lost(Some(ObjectPlace::Offset(inside)));
+                let name = format!("{length} {filter}");
+                assert_finds(&opened(pdf, newest), &[(5, found.unwrap_or(lost))], &name);
+            }
+        }
     }
 
     #[test]
