@@ -2902,8 +2902,8 @@ mod tests {
              8 0 obj\n{}\nendobj\n\
              9 0 obj\n<< /Length 3 >>\nstream\n5 0 obj\n69\nendstream\nendobj\n\
              5 0 obj\n55\nendobj\n4 0 obj\n(abc\n10 0 obj\n70\nendobj\n",
-            direct.len(),
-            indirect.len()
+            direct.len() - 1,
+            indirect.len() - 1
         );
         let data = objects.as_bytes();
         let copies = walk(data, &candidates(data));
@@ -3067,8 +3067,8 @@ mod tests {
              8 0 obj\n{}\nendobj\n\
              9 0 obj\n<< /Length 3 >>\nstream{wrong}endstream\nendobj\n\
              5 0 obj\n55\nendobj\n",
-            direct.len(),
-            indirect.len()
+            direct.len() - 1,
+            indirect.len() - 1
         );
         let pdf = scanned(&objects);
         assert_eq!(pdf.xref().get::<u32>(ObjectIdentifier::new(5, 0)), Some(55));
