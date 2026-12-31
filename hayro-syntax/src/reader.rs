@@ -138,6 +138,7 @@ struct ReaderContextData<'a> {
     in_content_stream: bool,
     in_object_stream: bool,
     obj_number: Option<ObjectIdentifier>,
+    plain_only: bool,
     parent_chain: SmallVec<[ObjectIdentifier; 8]>,
 }
 
@@ -158,8 +159,19 @@ impl<'a> ReaderContext<'a> {
             in_content_stream,
             obj_number: None,
             in_object_stream: false,
+            plain_only: false,
             parent_chain: smallvec![],
         })))
+    }
+
+    /// To read an object stream. Its own values can't be in another one, so it is the same whatever
+    /// asks for it.
+    pub(crate) fn of_object_stream(xref: &'a XRef) -> Self {
+        let mut ctx = Self::new(xref, false);
+        if let ReaderContextInner::Shared(inner) = &mut ctx.0 {
+            Arc::make_mut(inner).plain_only = true;
+        }
+        ctx
     }
 
     pub fn dummy() -> Self {
@@ -194,6 +206,15 @@ impl<'a> ReaderContext<'a> {
     pub(crate) fn in_object_stream(&self) -> bool {
         match &self.0 {
             ReaderContextInner::Shared(inner) => inner.in_object_stream,
+            ReaderContextInner::Dummy { .. } => false,
+        }
+    }
+
+    /// Whether objects in object streams don't count.
+    #[inline]
+    pub(crate) fn plain_only(&self) -> bool {
+        match &self.0 {
+            ReaderContextInner::Shared(inner) => inner.plain_only,
             ReaderContextInner::Dummy { .. } => false,
         }
     }

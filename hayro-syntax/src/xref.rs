@@ -1038,17 +1038,14 @@ impl XRef {
     /// What the file has of the object, and the object if it can be read. The answer is the same
     /// whatever was read before.
     pub fn look_up(&self, id: ObjectIdentifier) -> (Found, Option<Object<'_>>) {
-        match self.look(id, &ReaderContext::new(self, false)) {
-            Some(answer) => (self.found(&answer), answer.object),
-            None => (Found::Lost(None), None),
-        }
+        let answer = self.look(id, &ReaderContext::new(self, false));
+        (self.found(&answer), answer.object)
     }
 
     /// What the file has of the object.
     pub fn find(&self, id: ObjectIdentifier) -> Found {
         // A type that takes no time to read if there is much to it.
-        let answer = self.look::<Null>(id, &ReaderContext::new(self, false));
-        answer.map_or(Found::Lost(None), |answer| self.found(&answer))
+        self.found(&self.look::<Null>(id, &ReaderContext::new(self, false)))
     }
 
     /// Whether the file was opened by its table, no part of that misleads, and every row leads to its
@@ -1074,11 +1071,8 @@ impl XRef {
     /// its bytes could be the rest of an array in this one.
     pub fn packed_object_data(&self, id: ObjectIdentifier) -> Option<&[u8]> {
         let ctx = ReaderContext::new(self, false);
-        let (stream, index) = match self.look::<Null>(id, &ctx)?.entry? {
-            EntryType::Normal(_) => return None,
-            EntryType::ObjStream(stream, index) => (self.object_stream(stream, &ctx)??, index),
-            EntryType::StreamCopy(offset, index) => (self.stream_copy(offset, &ctx)??, index),
-        };
+        let (stream, index) = self.look::<Null>(id, &ctx).entry?.packed()?;
+        let stream = self.object_stream(stream)?;
         (stream.obj_number(index)? == id.obj_number).then(|| stream.member_data(index))?
     }
 
@@ -1113,19 +1107,16 @@ impl XRef {
             for (id, entry) in rows {
                 let leads_there = match *entry {
                     EntryType::Normal(offset) => header_at(data, offset) == Some(*id),
-                    EntryType::ObjStream(stream, index) => self
-                        .object_stream(stream, &ctx)
-                        .flatten()
-                        .is_some_and(|stream| stream.obj_number(index) == Some(id.obj_number)),
-                    EntryType::StreamCopy(..) => false,
+                    _ => entry.packed().is_some_and(|(stream, index)| {
+                        let stream = self.object_stream(stream);
+                        stream.and_then(|stream| stream.obj_number(index)) == Some(id.obj_number)
+                    }),
                 };
                 if leads_there {
                     places.push((*id, place(*entry)));
                     continue;
                 }
-                let Some(answer) = self.look::<Null>(*id, &ctx) else {
-                    continue;
-                };
+                let answer = self.look::<Null>(*id, &ctx);
                 let newest = match answer.kind {
                     Kind::Scanned { .. } => self.copies()?.newest(*id),
                     _ => None,
@@ -1212,37 +1203,24 @@ impl XRef {
             return None;
         };
         let id = header_at(repr.data.get().as_ref(), offset).filter(|id| id.gen_number == 0)?;
-        let answer = self.look::<Stream<'_>>(id, &ReaderContext::new(self, false))?;
+        let answer = self.look::<Stream<'_>>(id, &ReaderContext::new(self, false));
         (answer.entry == Some(EntryType::Normal(offset))).then_some(id.obj_number)
     }
 
-    fn look<'a, T>(&'a self, id: ObjectIdentifier, ctx: &ReaderContext<'a>) -> Option<Answer<T>>
-    where
-        T: ObjectLike<'a>,
-    {
-        self.look_among(id, false, ctx)
-    }
-
-    /// `None` if the object is read to read itself. With `plain`, one in an object stream doesn't
-    /// count.
-    fn look_among<'a, T>(
-        &'a self,
-        id: ObjectIdentifier,
-        plain: bool,
-        ctx: &ReaderContext<'a>,
-    ) -> Option<Answer<T>>
+    fn look<'a, T>(&'a self, id: ObjectIdentifier, ctx: &ReaderContext<'a>) -> Answer<T>
     where
         T: ObjectLike<'a>,
     {
         let Inner::Some(repr) = &self.0 else {
-            return Some(Answer::none(Kind::Nothing));
+            return Answer::none(Kind::Nothing);
         };
+        // It is read to read itself.
         if ctx.parent_chain_contains(&id) {
-            return None;
+            return Answer::none(Kind::Lost);
         }
         let (table, data) = (&repr.table, repr.data.get().as_ref());
         if table.by_scan {
-            return self.look_in_copies(id, false, plain, ctx);
+            return self.look_in_copies(id, false, ctx);
         }
 
         let mut meant = table.meant_by_newer(data);
@@ -1251,9 +1229,9 @@ impl XRef {
             let entry = table.row(meant, id);
             if let Some(entry) = entry
                 && failed != Some(entry)
-                && (!plain || matches!(entry, EntryType::Normal(_)))
+                && (!ctx.plain_only() || matches!(entry, EntryType::Normal(_)))
             {
-                if let Some(read) = self.read_at(id, entry, ctx)? {
+                if let Some(read) = self.read_at(id, entry, ctx) {
                     let is_written = table.rows.get(&id) == Some(&entry);
                     let kind = match read.newer_unread || !is_written {
                         true => Kind::Scanned {
@@ -1261,11 +1239,11 @@ impl XRef {
                         },
                         false => Kind::Row,
                     };
-                    return Some(Answer {
+                    return Answer {
                         kind,
                         entry: Some(entry),
                         object: read.object,
-                    });
+                    };
                 }
                 failed = Some(entry);
             }
@@ -1280,11 +1258,11 @@ impl XRef {
         };
 
         match entry {
-            Some(entry) => self.look_elsewhere(id, entry, meant, plain, ctx),
+            Some(entry) => self.look_elsewhere(id, entry, meant, ctx),
             None if meant.is_some_and(|meant| meant.is_in_doubt(id.obj_number)) => {
-                self.look_in_copies(id, true, plain, ctx)
+                self.look_in_copies(id, true, ctx)
             }
-            None => Some(Answer::none(Kind::Nothing)),
+            None => Answer::none(Kind::Nothing),
         }
     }
 
@@ -1293,43 +1271,42 @@ impl XRef {
         &'a self,
         id: ObjectIdentifier,
         doubted: bool,
-        plain: bool,
         ctx: &ReaderContext<'a>,
-    ) -> Option<Answer<T>>
+    ) -> Answer<T>
     where
         T: ObjectLike<'a>,
     {
         let Some(copies) = self.copies() else {
-            return Some(Answer::none(Kind::Nothing));
+            return Answer::none(Kind::Nothing);
         };
         let mut newer_unread = doubted;
         for copy in copies.of(id).rev() {
-            if plain && copy.packed.is_some() {
+            if ctx.plain_only() && copy.packed.is_some() {
                 continue;
             }
             let entry = copy.entry();
             if copy.readable
-                && let Some(read) = self.read_at(id, entry, ctx)?
+                && let Some(read) = self.read_at(id, entry, ctx)
             {
                 newer_unread |= read.newer_unread
                     || copies.is_swallowed_after(id, copy.offset)
                     || copies.may_be_unread_after(id.gen_number, Some(copy.offset));
-                return Some(Answer {
+                return Answer {
                     kind: Kind::Scanned { newer_unread },
                     entry: Some(entry),
                     object: read.object,
-                });
+                };
             }
             newer_unread = true;
         }
-        Some(match copies.newest(id) {
+        match copies.newest(id) {
             Some(newest) => Answer {
                 entry: Some(newest),
                 ..Answer::none(Kind::Lost)
             },
             None if copies.may_be_unread_after(id.gen_number, None) => Answer::none(Kind::Lost),
             None => Answer::none(Kind::Nothing),
-        })
+        }
     }
 
     /// The object whose row, `entry`, doesn't lead to it.
@@ -1338,24 +1315,20 @@ impl XRef {
         id: ObjectIdentifier,
         entry: EntryType,
         meant: Option<&Meant>,
-        plain: bool,
         ctx: &ReaderContext<'a>,
-    ) -> Option<Answer<T>>
+    ) -> Answer<T>
     where
         T: ObjectLike<'a>,
     {
-        let answer = self.look_in_copies(id, false, plain, ctx)?;
-        if answer.entry.is_some() {
-            return Some(answer);
-        }
-        let Inner::Some(repr) = &self.0 else {
-            return Some(answer);
+        let answer = self.look_in_copies(id, false, ctx);
+        let (Inner::Some(repr), None, Some(copies)) = (&self.0, answer.entry, self.copies()) else {
+            return answer;
         };
         let (table, data) = (&repr.table, repr.data.get().as_ref());
-        let lost = Some(Answer {
+        let lost = Answer {
             entry: Some(entry),
             ..Answer::none(Kind::Lost)
-        });
+        };
         let EntryType::Normal(at) = entry else {
             return lost;
         };
@@ -1368,101 +1341,89 @@ impl XRef {
             // The key of an encrypted object depends on its number.
             if repr.decryptor.is_none()
                 && let Some(own) = own
-                && self.is_misnumbered(at, header, own, ctx)?
+                && (!ctx.plain_only() || matches!(own, EntryType::Normal(_)))
+                && self.is_misnumbered(at, header, own)
             {
-                return Some(Answer {
+                return Answer {
                     kind: Kind::Misnumbered,
                     entry: Some(entry),
                     object: self.read_plain(at, ctx),
-                });
+                };
             }
             return lost;
         }
-        let copies = self.copies()?;
         let leads_nowhere = at == 0 || at >= data.len() || copies.is_in_an_object(at);
         let may_have_copy = header == Some(id)
             || copies.has_number(id.obj_number)
             || !copies.unread_streams.is_empty();
         match leads_nowhere && !may_have_copy {
-            true => Some(answer),
+            true => answer,
             false => lost,
         }
     }
 
     /// Whether the object at `at` is a sound one, and so is the object `header` that it says it is,
     /// at its own row. Many rows can lead to it, so this is worked out once.
-    fn is_misnumbered<'a>(
-        &'a self,
-        at: usize,
-        header: ObjectIdentifier,
-        own: EntryType,
-        ctx: &ReaderContext<'a>,
-    ) -> Option<bool> {
+    fn is_misnumbered(&self, at: usize, header: ObjectIdentifier, own: EntryType) -> bool {
         let Inner::Some(repr) = &self.0 else {
-            return Some(false);
+            return false;
         };
         if let Some(known) = repr.table.misnumbered.get().get(&at) {
-            return Some(*known);
+            return *known;
         }
-        if ctx.parent_chain_contains(&header) {
-            return None;
-        }
-        let is_misnumbered = self.read_at::<Null>(header, own, ctx)?.is_some()
-            && self.read_plain::<Object<'_>>(at, ctx).is_some();
+        // Whatever these objects refer to doesn't matter.
+        let ctx = ReaderContext::dummy();
+        let is_misnumbered = self.read_at::<Null>(header, own, &ctx).is_some()
+            && self.read_plain::<Object<'_>>(at, &ctx).is_some();
         repr.table.misnumbered.get().insert(at, is_misnumbered);
-        Some(is_misnumbered)
+        is_misnumbered
     }
 
-    /// The object at `entry`, `Some(None)` if there is no whole one of this number, and `None` if
-    /// it is read to read itself.
+    /// The object at `entry`, `None` if there is no whole one of this number.
     fn read_at<'a, T>(
         &'a self,
         id: ObjectIdentifier,
         entry: EntryType,
         ctx: &ReaderContext<'a>,
-    ) -> Option<Option<ReadObject<T>>>
+    ) -> Option<ReadObject<T>>
     where
         T: ObjectLike<'a>,
     {
         let Inner::Some(repr) = &self.0 else {
-            return Some(None);
+            return None;
         };
-        let mut ctx = ctx.clone();
-        let (stream, index) = match entry {
+        let (object, is_whole, newer_unread) = match entry {
             EntryType::Normal(offset) => {
                 if header_at(repr.data.get().as_ref(), offset) != Some(id) {
-                    return Some(None);
+                    return None;
                 }
-                let object = self.read_plain(offset, &ctx);
+                let object = self.read_plain(offset, ctx);
                 let is_whole =
-                    object.is_some() || self.read_plain::<Object<'_>>(offset, &ctx).is_some();
-                return Some(is_whole.then_some(ReadObject {
-                    object,
-                    newer_unread: false,
-                }));
+                    object.is_some() || self.read_plain::<Object<'_>>(offset, ctx).is_some();
+                (object, is_whole, false)
             }
-            EntryType::ObjStream(stream, _) if stream == id.obj_number => return Some(None),
-            EntryType::ObjStream(stream, index) => {
+            _ => {
+                let (stream, index) = entry.packed()?;
+                if stream == ObjectStreamKey::Number(id.obj_number) {
+                    return None;
+                }
+                let stream = self.object_stream(stream)?;
+                if stream.obj_number(index) != Some(id.obj_number) {
+                    return None;
+                }
+                let mut ctx = ctx.clone();
                 ctx.parent_chain_push(id);
-                (self.object_stream(stream, &ctx)?, index)
-            }
-            EntryType::StreamCopy(offset, index) => {
-                ctx.parent_chain_push(id);
-                (self.stream_copy(offset, &ctx)?, index)
+                ctx.set_obj_number(id);
+                ctx.set_in_content_stream(false);
+                let object = stream.get(index, &ctx);
+                let is_whole = object.is_some() || stream.get::<Object<'_>>(index, &ctx).is_some();
+                (object, is_whole, stream.newer_unread)
             }
         };
-        let Some(stream) = stream.filter(|stream| stream.obj_number(index) == Some(id.obj_number))
-        else {
-            return Some(None);
-        };
-        ctx.set_obj_number(id);
-        ctx.set_in_content_stream(false);
-        let object = stream.get(index, &ctx);
-        let is_whole = object.is_some() || stream.get::<Object<'_>>(index, &ctx).is_some();
-        Some(is_whole.then_some(ReadObject {
+        is_whole.then_some(ReadObject {
             object,
-            newer_unread: stream.newer_unread,
-        }))
+            newer_unread,
+        })
     }
 
     /// The object at `offset`, whatever its number.
@@ -1481,60 +1442,32 @@ impl XRef {
         Some(reader.read_with_context::<IndirectObject<T>>(&ctx)?.get())
     }
 
-    /// The object stream with this number, `Some(None)` if it can't be read, and `None` if it is
-    /// read to read itself.
-    fn object_stream<'a>(
-        &'a self,
-        number: u32,
-        ctx: &ReaderContext<'a>,
-    ) -> Option<Option<&'a ObjectStream>> {
+    fn object_stream(&self, key: ObjectStreamKey) -> Option<&ObjectStream> {
         let Inner::Some(repr) = &self.0 else {
-            return Some(None);
-        };
-        let id = ObjectIdentifier::new(number, 0);
-        if ctx.parent_chain_contains(&id) {
             return None;
-        }
-        Some(
-            repr.data
-                .object_stream(ObjectStreamKey::Number(number), || {
-                    let answer = self.look_among::<Stream<'_>>(id, true, ctx)?;
+        };
+        repr.data.object_stream(key, || {
+            let ctx = ReaderContext::of_object_stream(self);
+            let (stream, newer_unread) = match key {
+                ObjectStreamKey::Number(number) => {
+                    let answer = self.look::<Stream<'_>>(ObjectIdentifier::new(number, 0), &ctx);
                     let newer_unread = matches!(answer.kind, Kind::Scanned { newer_unread: true });
-                    Some(ObjectStream {
-                        newer_unread,
-                        ..ObjectStream::new(&answer.object?)?
-                    })
-                }),
-        )
-    }
-
-    /// As [`Self::object_stream`], for the copy at `offset`.
-    fn stream_copy<'a>(
-        &'a self,
-        offset: usize,
-        ctx: &ReaderContext<'a>,
-    ) -> Option<Option<&'a ObjectStream>> {
-        let Inner::Some(repr) = &self.0 else {
-            return Some(None);
-        };
-        let header = header_at(repr.data.get().as_ref(), offset);
-        if header.is_some_and(|id| ctx.parent_chain_contains(&id)) {
-            return None;
-        }
-        Some(
-            repr.data
-                .object_stream(ObjectStreamKey::Offset(offset), || {
-                    let stream = self.read_plain::<Stream<'_>>(offset, ctx)?;
+                    (answer.object?, newer_unread)
+                }
+                ObjectStreamKey::Offset(offset) => {
+                    let id = header_at(repr.data.get().as_ref(), offset)?;
                     let copies = self.copies()?;
-                    Some(ObjectStream {
-                        newer_unread: copies.is_swallowed_after(header?, offset)
-                            || (copies.of(header?).rev())
-                                .take_while(|copy| copy.offset > offset)
-                                .any(|copy| !copy.readable),
-                        ..ObjectStream::new(&stream)?
-                    })
-                }),
-        )
+                    let mut newer = copies.of(id).rev().take_while(|copy| copy.offset > offset);
+                    let newer_unread =
+                        copies.is_swallowed_after(id, offset) || newer.any(|copy| !copy.readable);
+                    (self.read_plain(offset, &ctx)?, newer_unread)
+                }
+            };
+            Some(ObjectStream {
+                newer_unread,
+                ..ObjectStream::new(&stream)?
+            })
+        })
     }
 
     #[inline]
@@ -1582,7 +1515,7 @@ impl XRef {
     where
         T: ObjectLike<'a>,
     {
-        self.look::<T>(id, ctx)?.object
+        self.look::<T>(id, ctx).object
     }
 }
 
@@ -1646,6 +1579,17 @@ enum EntryType {
     ObjStream(u32, u32),
     /// The offset of one copy of an object stream and the index in it, as a scan found them.
     StreamCopy(usize, u32),
+}
+
+impl EntryType {
+    /// The object stream that the object is in, and its index there.
+    fn packed(self) -> Option<(ObjectStreamKey, u32)> {
+        match self {
+            Self::Normal(_) => None,
+            Self::ObjStream(number, index) => Some((ObjectStreamKey::Number(number), index)),
+            Self::StreamCopy(offset, index) => Some((ObjectStreamKey::Offset(offset), index)),
+        }
+    }
 }
 
 type XrefMap = FxHashMap<ObjectIdentifier, EntryType>;
@@ -3475,7 +3419,10 @@ mod tests {
         assert!(found.is_empty());
     }
 
-    fn with_rows(pdf: String, entries: impl IntoIterator<Item = (u32, EntryType)>) -> XRef {
+    fn with_rows(
+        pdf: impl Into<Vec<u8>>,
+        entries: impl IntoIterator<Item = (u32, EntryType)>,
+    ) -> XRef {
         let table = Table {
             rows: entries
                 .into_iter()
@@ -3484,7 +3431,150 @@ mod tests {
             ..Table::default()
         };
         let input = XRefInput::TrailerDictData(b"<< /Root 1 0 R >>");
-        XRef::new(pdf.into_bytes().into(), table, input, b"").unwrap()
+        XRef::new(pdf.into().into(), table, input, b"").unwrap()
+    }
+
+    #[test]
+    fn an_object_stream_takes_its_own_values_from_plain_objects() {
+        for (key, value, data, needs_it) in [
+            ("/N", "1", "7 0 70", true),
+            ("/First", "4", "7 0 70", true),
+            ("/Filter", "/ASCIIHexDecode", "37203020 3730>", true),
+            ("/Length", "6", "7 0 70", false),
+        ] {
+            for is_packed in [false, true] {
+                let name = format!("{key}, packed: {is_packed}");
+                let mut pdf = SCAN_HEAD.to_string();
+                let mut put = |number: u32, body: &str| {
+                    let at = pdf.len();
+                    pdf += &format!("{number} 0 obj\n{body}\nendobj\n");
+                    (number, EntryType::Normal(at))
+                };
+                let direct = [("/N", "1"), ("/First", "4"), ("/Length", "6")];
+                let direct = direct.iter().filter(|(other, _)| *other != key);
+                let direct: String = direct
+                    .map(|(key, value)| format!("{key} {value} "))
+                    .collect();
+                let dict = format!("<< /Type /ObjStm {direct}{key} 8 0 R >>");
+                let mut rows = vec![
+                    put(6, &format!("{dict}\nstream\n{data}\nendstream")),
+                    (7, EntryType::ObjStream(6, 0)),
+                ];
+                if is_packed {
+                    rows.push(put(9, &members(&[(8, value)])));
+                    rows.push((8, EntryType::ObjStream(9, 0)));
+                } else {
+                    rows.push(put(8, value));
+                }
+                let place = |number: u32| {
+                    (
+                        number,
+                        EntryType::Normal(pdf_find(pdf.as_bytes(), &format!("{number} 0 obj"))),
+                    )
+                };
+                rows.extend([place(1), place(2)]);
+                let place = ObjectPlace::Packed {
+                    stream: 6,
+                    index: 0,
+                };
+                for value_first in [false, true] {
+                    let xref = with_rows(pdf.clone(), rows.clone());
+                    if value_first {
+                        assert!(xref.get::<Object<'_>>(id(8)).is_some(), "{name}");
+                    }
+                    let (found, number) = match is_packed && needs_it {
+                        true => (Found::Lost(Some(place)), None),
+                        false => (Found::Row(place), Some(70)),
+                    };
+                    assert_eq!(xref.find(id(7)), found, "{name}");
+                    assert_eq!(numbers(&xref, [7]), [number], "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_chain_of_object_streams_does_not_run_out_of_stack() {
+        const STREAMS: u32 = 10_000;
+        let read = || {
+            let mut pdf = SCAN_HEAD.to_string();
+            let mut rows = vec![
+                (1, EntryType::Normal(0)),
+                (2, EntryType::Normal(pdf_find(pdf.as_bytes(), "2 0 obj"))),
+            ];
+            // Each stream has the count of the one before it.
+            let count = |stream: u32| 10 + 2 * stream + 1;
+            for stream in 0..STREAMS {
+                let number = 10 + 2 * stream;
+                rows.push((number, EntryType::Normal(pdf.len())));
+                rows.push((count(stream), EntryType::ObjStream(number, 0)));
+                let object = members(&[(count(stream) as usize, "1")]);
+                let object = match stream + 1 < STREAMS {
+                    true => object.replace("/N 1", &format!("/N {} 0 R", count(stream + 1))),
+                    false => object,
+                };
+                pdf += &format!("{number} 0 obj\n{object}\nendobj\n");
+            }
+            let open = || with_rows(pdf.clone(), rows.clone());
+            let (alone, backward) = (open(), open());
+            let last = STREAMS - 1;
+            assert_eq!(numbers(&backward, [count(last)]), [Some(1)]);
+            for stream in (0..last).rev() {
+                assert_eq!(numbers(&backward, [count(stream)]), [None], "{stream}");
+            }
+            let place = ObjectPlace::Packed {
+                stream: 10,
+                index: 0,
+            };
+            for xref in [alone, backward] {
+                assert_eq!(xref.find(id(count(0))), Found::Lost(Some(place)));
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        thread.spawn(read).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn an_object_stream_is_the_same_whatever_object_asks_for_it() {
+        let packed = deflated(b"\x025 0 61 ");
+        let mut pdf = SCAN_HEAD.as_bytes().to_vec();
+        let place = |pdf: &[u8], number| pdf_find(pdf, &format!("{number} 0 obj"));
+        let head = [1, 2].map(|number| (number, EntryType::Normal(place(&pdf, number))));
+        let stream = EntryType::Normal(pdf.len());
+        let dict = "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode /DecodeParms 8 0 R";
+        let len = packed.len();
+        pdf.extend(format!("7 0 obj\n<< {dict} /Length {len} >>\nstream\n").bytes());
+        pdf.extend(packed);
+        pdf.extend(b"\nendstream\nendobj\n");
+        // Its length is in the object stream that takes its parameters from it.
+        let params = "<< /Length 5 0 R /Predictor 12 /Columns 7 >>\nstream\na\nendstream";
+        let (_, params) = put(&mut pdf, 8, params);
+        let rows = head.into_iter().chain([
+            (5, EntryType::ObjStream(7, 0)),
+            (7, stream),
+            (8, EntryType::Normal(params)),
+        ]);
+        for reads_first in [false, true] {
+            let xref = with_rows(pdf.clone(), rows.clone());
+            if reads_first {
+                assert!(xref.get::<Stream<'_>>(id(8)).is_some());
+            }
+            assert_eq!(numbers(&xref, [5]), [Some(61)], "{reads_first}");
+        }
+    }
+
+    #[test]
+    fn an_object_stream_with_the_header_of_an_object_in_it_is_lost() {
+        let (mut pdf, entries) = start();
+        let (_, at) = put(&mut pdf, 5, members(&[(5, "50")]));
+        let plain = |(number, at)| (number as u32, EntryType::Normal(at));
+        let rows = entries.into_iter().map(plain);
+        let rows = rows.chain([
+            (5, EntryType::ObjStream(7, 0)),
+            (7, EntryType::Normal(at)),
+        ]);
+        let lost = Found::Lost(Some(ObjectPlace::Offset(at)));
+        assert_eq!(with_rows(pdf, rows).find(id(7)), lost);
     }
 
     #[test]
