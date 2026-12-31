@@ -751,6 +751,7 @@ fn unpack_pass(
     bytes: &[u8],
     data: &PdfData,
     plain: &[Copy],
+    objstms: &[Copy],
     decryptor: &Option<Decryptor>,
     key: &[u8],
     attempted: &mut BTreeSet<(usize, Vec<u8>)>,
@@ -759,10 +760,7 @@ fn unpack_pass(
 ) {
     let prelim = plain_xref(data, plain, decryptor);
     let ctx = ReaderContext::new(&prelim, false);
-    for copy in plain
-        .iter()
-        .filter(|copy| copy.readable && object_stream_dict(bytes, copy).is_some())
-    {
+    for copy in objstms {
         if !attempted.insert((copy.offset, key.to_vec())) {
             continue;
         }
@@ -810,15 +808,23 @@ impl<'a> Scan<'a> {
         let mut chosen: Option<Trailer<'a>> = None;
         let mut fallback_trailer: Option<Trailer<'a>> = None;
 
+        let objstms: Vec<Copy> = plain
+            .iter()
+            .filter(|copy| copy.readable && object_stream_dict(bytes, copy).is_some())
+            .copied()
+            .collect();
+        let mut seen_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut newest_readable: FxHashMap<ObjectIdentifier, Copy> = FxHashMap::default();
         for copy in plain.iter().filter(|copy| copy.readable) {
             newest_readable.insert(copy.id, *copy);
         }
         if !encrypted {
+            seen_keys.insert(vec![]);
             unpack_pass(
                 bytes,
                 data,
                 &plain,
+                &objstms,
                 &None,
                 &[],
                 &mut attempted,
@@ -848,16 +854,20 @@ impl<'a> Scan<'a> {
                 fallback_trailer = Some(trailer.clone());
             }
             let packed_before = packed.len();
-            unpack_pass(
-                bytes,
-                data,
-                &plain,
-                &decryptor,
-                &encrypt_key(trailer),
-                &mut attempted,
-                &mut packed,
-                &mut streams,
-            );
+            let key = encrypt_key(trailer);
+            if seen_keys.insert(key.clone()) {
+                unpack_pass(
+                    bytes,
+                    data,
+                    &plain,
+                    &objstms,
+                    &decryptor,
+                    &key,
+                    &mut attempted,
+                    &mut packed,
+                    &mut streams,
+                );
+            }
             merge_packed(&mut newest_readable, &packed, packed_before);
             let root_ok = match trailer.dict.get_raw::<Dict<'_>>(ROOT) {
                 Some(MaybeRef::NotRef(dict)) => dict.contains_key(PAGES),
