@@ -807,6 +807,9 @@ struct Copies {
     in_file_order: Vec<Copy>,
     /// Sorted by identifier, then by rank.
     by_id: Vec<u32>,
+    /// Where the last copy of an object is that can't be read, and the last one in doubt.
+    last_unread: FxHashMap<ObjectIdentifier, usize>,
+    last_in_doubt: FxHashMap<ObjectIdentifier, usize>,
     /// Where the object streams that can't be read are, in file order.
     unread_streams: Vec<usize>,
 }
@@ -819,10 +822,26 @@ impl Copies {
             let copy = &in_file_order[*index as usize];
             (copy.id, copy.rank())
         });
+        // Many in a row would cost each lookup, and only the last counts.
+        by_id.dedup_by(|next, kept| {
+            let [next_copy, copy] = [*next, *kept].map(|index| &in_file_order[index as usize]);
+            let is_same = next_copy.id == copy.id && next_copy.in_doubt == copy.in_doubt;
+            let is_needless = is_same && !next_copy.readable && !copy.readable;
+            if is_needless {
+                *kept = *next;
+            }
+            is_needless
+        });
+        let last = |is_meant: fn(&&Copy) -> bool| {
+            let copies = in_file_order.iter().filter(is_meant);
+            copies.map(|copy| (copy.id, copy.offset)).collect()
+        };
         Self {
+            last_unread: last(|copy| !copy.readable),
+            last_in_doubt: last(|copy| copy.in_doubt),
             in_file_order,
             by_id,
-            ..Self::default()
+            unread_streams: vec![],
         }
     }
 
@@ -855,6 +874,17 @@ impl Copies {
         let same = |a: &u32, b: &u32| self.at(*a).id == self.at(*b).id;
         let copies = self.by_id.chunk_by(same);
         copies.map(|copies| self.at(copies[0]).id)
+    }
+
+    fn is_unread_after(&self, id: ObjectIdentifier, offset: usize) -> bool {
+        self.last_unread.get(&id).is_some_and(|last| *last > offset)
+    }
+
+    /// Whether a newer copy can't be read, or counts less as it is in doubt.
+    fn is_questioned(&self, copy: &Copy) -> bool {
+        let last_in_doubt = self.last_in_doubt.get(&copy.id);
+        self.is_unread_after(copy.id, copy.offset)
+            || !copy.in_doubt && last_in_doubt.is_some_and(|last| *last > copy.offset)
     }
 
     fn has_number(&self, number: u32) -> bool {
@@ -1260,17 +1290,15 @@ impl XRef {
         let Some(copies) = self.copies() else {
             return (Found::Nothing, None);
         };
-        let of_id = || {
-            let copies = copies.of(id).rev();
-            copies.filter(|copy| !ctx.plain_only() || copy.packed.is_none())
-        };
-        for copy in of_id().filter(|copy| copy.readable) {
+        let mut newer_unread = doubted;
+        for copy in copies.of(id).rev().filter(|copy| copy.readable) {
+            if ctx.plain_only() && copy.packed.is_some() {
+                continue;
+            }
             let entry = copy.entry();
             if let Some(read) = self.read_at(id, entry, ctx) {
-                // Each newer one can't be read, or counts less as it is in doubt.
-                let newer_unread = doubted
-                    || read.newer_unread
-                    || of_id().any(|other| other.offset > copy.offset)
+                newer_unread |= read.newer_unread
+                    || copies.is_questioned(copy)
                     || copies.may_be_unread_after(id.gen_number, Some(copy.offset));
                 let found = Found::Scanned {
                     place: entry,
@@ -1278,6 +1306,7 @@ impl XRef {
                 };
                 return (found, read.object);
             }
+            newer_unread = true;
         }
         match copies.highest(id) {
             None if !copies.may_be_unread_after(id.gen_number, None) => (Found::Nothing, None),
@@ -1436,8 +1465,7 @@ impl XRef {
                 ObjectStreamKey::Offset(offset) => {
                     let id = header_at(repr.data.get().as_ref(), offset)?;
                     let copies = self.copies()?;
-                    let mut newer = copies.of(id).filter(|copy| copy.offset > offset);
-                    let newer_unread = newer.any(|copy| !copy.readable);
+                    let newer_unread = copies.is_unread_after(id, offset);
                     let is_led_to =
                         self.look::<Null>(id, &ctx).0.place() == Some(EntryType::Normal(offset));
                     let number = (is_led_to && id.gen_number == 0).then_some(id.obj_number);
