@@ -655,15 +655,36 @@ struct Copies {
     sorted: Vec<Copy>,
     /// Where the last object stream is that can't be read.
     last_unread_stream: Option<usize>,
+    /// Indices into `sorted`, by where the copy stands.
+    by_offset: Vec<u32>,
 }
 
 impl Copies {
     fn new(mut copies: Vec<Copy>, last_unread_stream: Option<usize>) -> Self {
         copies.sort_by_key(|copy| (copy.id, copy.readable, copy.rank()));
+        let mut by_offset: Vec<u32> = (0..copies.len() as u32).collect();
+        by_offset.sort_by_key(|&i| copies[i as usize].offset);
         Self {
             sorted: copies,
             last_unread_stream,
+            by_offset,
         }
+    }
+
+    /// Whether a plain copy that reads whole, with a stream's length right and outside doubt,
+    /// has `at` inside it. Plain copies that read are whole disjointly, so the nearest before
+    /// `at` is the only one that can hold it.
+    fn in_a_whole_copy(&self, at: usize) -> bool {
+        let after = self
+            .by_offset
+            .partition_point(|&i| self.sorted[i as usize].offset <= at);
+        (0..after)
+            .rev()
+            .find_map(|i| {
+                let copy = &self.sorted[self.by_offset[i] as usize];
+                (copy.packed.is_none() && copy.readable).then_some(copy)
+            })
+            .is_some_and(|copy| at < copy.past && !copy.is_open && !copy.in_doubt)
     }
 
     /// The copies of one object that can't be read and those that can, the highest last.
@@ -1154,23 +1175,30 @@ impl XRef {
         let EntryType::Normal(at) = entry else {
             return (Found::Lost(Some(entry)), None);
         };
-        let own = header_at(data, at).and_then(|header| Some((header, table.row(meant, header)?)));
-        let is_allowed = |own: EntryType| !ctx.plain_only() || own.packed().is_none();
-        let leads_nowhere = at == 0 || at >= data.len();
-        let found = match own {
+        let header = header_at(data, at);
+        let own = header.and_then(|header| table.row(meant, header));
+        if let Some(header) = header
+            && own != Some(entry)
+        {
             // The key of an encrypted object depends on its number.
-            Some((header, own))
-                if repr.decryptor.is_none()
-                    && own != entry
-                    && is_allowed(own)
-                    && self.is_misnumbered(at, header, own) =>
-            {
-                Found::Misnumbered(entry)
-            }
-            _ if leads_nowhere && !copies.may_hold(id.obj_number) => Found::Nothing,
-            _ => Found::Lost(Some(entry)),
-        };
-        (found, None)
+            let misnumbered = repr.decryptor.is_none()
+                && own.is_some_and(|own| {
+                    (!ctx.plain_only() || own.packed().is_none())
+                        && self.is_misnumbered(at, header, own)
+                });
+            return (
+                match misnumbered {
+                    true => Found::Misnumbered(entry),
+                    false => Found::Lost(Some(entry)),
+                },
+                None,
+            );
+        }
+        let leads_nowhere = at == 0 || at >= data.len() || copies.in_a_whole_copy(at);
+        match leads_nowhere && !copies.may_hold(id.obj_number) {
+            true => (Found::Nothing, None),
+            false => (Found::Lost(Some(entry)), None),
+        }
     }
 
     /// Whether the object at `at` is a sound one, and so is the object `header` that it says it is,
@@ -2737,7 +2765,7 @@ mod tests {
             let expected = match name {
                 "object 3 is damaged" | "object 3 is glued and damaged" => ["scanned", "lost"],
                 "object 4 is elsewhere too" | "packed, object 4 elsewhere" => ["row", "scanned"],
-                "the table has object 4 at object 3" => ["row", "lost"],
+                "the table has object 4 at object 3" => ["row", "nothing"],
                 _ => ["row", "misnumbered"],
             };
             assert_eq!(kinds, expected, "{name}");
@@ -5134,7 +5162,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_that_leads_into_another_object_is_damage_and_one_to_nothing_is_none() {
+    fn a_row_that_leads_to_nothing_or_into_a_whole_object_is_none() {
         let (mut pdf, mut entries) = start();
         let string = put(&mut pdf, 5, "(a string)");
         let stream = put(&mut pdf, 8, "<< /Length 3 >>\nstream\nabc\nendstream");
@@ -5146,9 +5174,9 @@ mod tests {
         for (name, at, leads_nowhere) in [
             ("at 0", 0, true),
             ("past the end", 1 << 20, true),
-            ("at an object", string.1, false),
-            ("in an object", string.1 + 12, false),
-            ("in a stream", stream.1 + 32, false),
+            ("at an object", string.1, true),
+            ("in an object", string.1 + 12, true),
+            ("in a stream", stream.1 + 32, true),
         ] {
             let mut entries = entries.clone();
             entries.push((6, at));
@@ -5172,6 +5200,26 @@ mod tests {
         let place = ObjectPlace::Offset(damaged.1);
         assert_eq!(xref.look_up(id(6)), (Found::Lost(Some(place)), None));
         assert!(!xref.is_sound());
+    }
+
+    #[test]
+    fn a_row_into_a_stream_leads_nowhere_only_if_its_length_is_right() {
+        for filter in ["", "/Filter /FlateDecode "] {
+            for (length, found) in [(15, Some(Found::Nothing)), (999, None)] {
+                let (mut pdf, mut entries) = start();
+                let at = put(
+                    &mut pdf,
+                    6,
+                    format!("<< /Length {length} {filter}>>\nstream\nJUNKJUNKJUNKJUN\nendstream"),
+                );
+                let inside = pdf_find(&pdf, "JUNK") + 4;
+                entries.extend([at, (5, inside)]);
+                let newest = put_table(&mut pdf, &entries, "");
+                let lost = Found::Lost(Some(ObjectPlace::Offset(inside)));
+                let name = format!("{length} {filter}");
+                assert_finds(&open_at(pdf, newest), &[(5, found.unwrap_or(lost))], &name);
+            }
+        }
     }
 
     #[test]
