@@ -1,4 +1,4 @@
-use crate::object::ObjectIdentifier;
+use crate::object::{ObjRef, ObjectIdentifier};
 use crate::sync::Arc;
 use crate::trivia::{Comment, is_white_space_character};
 use crate::xref::XRef;
@@ -138,6 +138,8 @@ struct ReaderContextData<'a> {
     in_content_stream: bool,
     in_object_stream: bool,
     obj_number: Option<ObjectIdentifier>,
+    plain_only: bool,
+    is_length: bool,
     parent_chain: SmallVec<[ObjectIdentifier; 8]>,
 }
 
@@ -158,8 +160,20 @@ impl<'a> ReaderContext<'a> {
             in_content_stream,
             obj_number: None,
             in_object_stream: false,
+            plain_only: false,
+            is_length: false,
             parent_chain: smallvec![],
         })))
+    }
+
+    /// To read an object stream. Its own values can't be in another one, so it is the same whatever
+    /// asks for it.
+    pub(crate) fn of_object_stream(xref: &'a XRef) -> Self {
+        let mut ctx = Self::new(xref, false);
+        if let ReaderContextInner::Shared(inner) = &mut ctx.0 {
+            Arc::make_mut(inner).plain_only = true;
+        }
+        ctx
     }
 
     pub fn dummy() -> Self {
@@ -194,6 +208,28 @@ impl<'a> ReaderContext<'a> {
     pub(crate) fn in_object_stream(&self) -> bool {
         match &self.0 {
             ReaderContextInner::Shared(inner) => inner.in_object_stream,
+            ReaderContextInner::Dummy { .. } => false,
+        }
+    }
+
+    /// The length of a stream that is the object `id`. A stream there is no number, so its own length
+    /// isn't asked for.
+    pub(crate) fn length(&self, id: ObjRef) -> Option<usize> {
+        let mut ctx = self.clone();
+        let ReaderContextInner::Shared(inner) = &mut ctx.0 else {
+            return None;
+        };
+        if core::mem::replace(&mut Arc::make_mut(inner).is_length, true) {
+            return None;
+        }
+        self.xref().get_with(id.into(), &ctx)
+    }
+
+    /// Whether objects in object streams don't count.
+    #[inline]
+    pub(crate) fn plain_only(&self) -> bool {
+        match &self.0 {
+            ReaderContextInner::Shared(inner) => inner.plain_only,
             ReaderContextInner::Dummy { .. } => false,
         }
     }

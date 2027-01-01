@@ -42,7 +42,7 @@ impl core::fmt::Display for DecryptionError {
 
 impl core::error::Error for DecryptionError {}
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Decryptor {
     key: Vec<u8>,
     strings: Cipher,

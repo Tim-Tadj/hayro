@@ -26,7 +26,6 @@ mod r#ref;
 mod string;
 mod tuple;
 
-pub(crate) mod indirect;
 pub(crate) mod name;
 
 pub mod array;
@@ -219,15 +218,13 @@ impl<'a> Readable<'a> for Object<'a> {
 
     fn read_indirect(r: &mut Reader<'a>, ctx: &ReaderContext<'a>) -> Option<Self> {
         if r.peek_bytes(2) == Some(b"<<") {
-            let mut cloned = r.clone();
-            let dict = Dict::read(&mut cloned, ctx)?;
-            cloned.skip_white_spaces_and_comments();
+            let dict = Dict::read(r, ctx)?;
+            let mut next = r.clone();
+            next.skip_white_spaces_and_comments();
 
-            if cloned.forward_tag(b"stream").is_some() {
-                return Some(Self::Stream(Stream::read_indirect(r, ctx)?));
+            if next.forward_tag(b"stream").is_some() {
+                return Some(Self::Stream(Stream::behind(r, dict)?));
             }
-
-            r.jump(cloned.offset());
 
             return Some(Self::Dict(dict));
         }
