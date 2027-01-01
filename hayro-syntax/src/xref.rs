@@ -451,6 +451,42 @@ fn doubt_at(doubt: &[Doubt], at: usize) -> Option<&Doubt> {
     doubt[..next].last().filter(|doubt| at < doubt.part.end)
 }
 
+/// The parts of the file that read, each with what is behind it up to the next if that is no object.
+fn known_parts(data: &[u8], plain: &[Copy]) -> Vec<Range<usize>> {
+    let certain = plain.iter().filter(|copy| copy.is_certain());
+    // The text of an open stream may be that of the next object too.
+    let parts = certain.flat_map(|copy| [copy.offset..copy.past, copy.end..copy.end]);
+    let mut parts: Vec<_> = parts.chain([0..0, data.len()..data.len()]).collect();
+    parts.sort_unstable_by_key(|part| (part.start, part.end));
+    for next in 1..parts.len() {
+        let gap = parts[next - 1].end..parts[next].start;
+        if data.get(gap).is_some_and(holds_no_object) {
+            parts[next - 1].end = parts[next].start;
+        }
+    }
+    parts
+}
+
+/// Whether there is nothing but tables, blanks and comments, so not even a damaged object.
+fn holds_no_object(gap: &[u8]) -> bool {
+    let mut reader = Reader::new(gap);
+    let mut next = Some(reader.clone());
+    while let Some(read) = next {
+        reader = read;
+        reader.skip_white_spaces_and_comments();
+        let mut read = reader.clone();
+        let is_known = read.forward_tag(b"endobj").is_some()
+            || read.forward_tag(b"startxref").is_some_and(|_| {
+                read.skip_white_spaces();
+                read.read_without_context::<usize>().is_some()
+            })
+            || read_xref_table_trailer(&mut read, &ReaderContext::dummy()).is_some();
+        next = is_known.then_some(read);
+    }
+    // Zeros are white space too, but also what a lost part of a file reads as.
+    reader.at_end() && !gap.contains(&0)
+}
+
 #[derive(Debug, Clone)]
 struct Trailer<'a> {
     offset: usize,
@@ -681,6 +717,7 @@ impl<'a> Scan<'a> {
             input: error.map_or(input.ok_or(XRefError::Unknown), Err),
             copies: Copies {
                 doubt,
+                known: known_parts(bytes, &copies),
                 ..unpacked.swap_remove(chosen.map_or(0, |(_, at)| at)).copies
             },
         }
@@ -697,6 +734,8 @@ struct Copies {
     /// Where the plain copies are that read whole, with a stream's length right and outside doubt.
     whole: Vec<Range<usize>>,
     doubt: Vec<Doubt>,
+    /// The parts of the file where no damaged object can be.
+    known: Vec<Range<usize>>,
 }
 
 impl Copies {
@@ -711,6 +750,7 @@ impl Copies {
             last_unread_stream,
             whole,
             doubt: vec![],
+            known: vec![],
         }
     }
 
@@ -1256,7 +1296,7 @@ impl XRef {
             {
                 *newer_unread |= match object_at(at) {
                     Some((_, is_missed)) => is_missed,
-                    None => !is_in(&copies.whole, at),
+                    None => !is_in(&copies.known, at),
                 };
             }
         }
@@ -1874,6 +1914,10 @@ fn meant_by(
 fn header_at(data: &[u8], offset: usize) -> Option<ObjectIdentifier> {
     // Many rows can lead into one long number.
     const MAX_LEN: usize = 64;
+    // In `15 0 obj` is no object 5.
+    if offset > 0 && data.get(offset - 1)?.is_ascii_digit() {
+        return None;
+    }
     let data = data.get(offset..)?;
     Reader::new(&data[..data.len().min(MAX_LEN)]).read_without_context::<ObjectIdentifier>()
 }
@@ -5747,5 +5791,102 @@ mod tests {
         let started = std::time::Instant::now();
         assert!((100..100 + ROWS).all(|number| xref.find(id(number)) == Found::Nothing));
         assert!(started.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn a_row_to_where_no_object_can_be_leaves_its_copy_sure() {
+        let open = "<< /Length 999 >>\nstream\nabc\nendstream";
+        for (name, text, skipped, is_told) in [
+            ("the word xref", "xref", 0, false),
+            ("a row", "0000000", 3, false),
+            ("the trailer", "trailer", 0, false),
+            ("its dictionary", "/Root", 0, false),
+            ("startxref", "startxref", 0, false),
+            ("behind startxref", "startxref", 10, false),
+            ("the end mark", "%%EOF", 0, false),
+            ("blanks between objects", "\n \n% ", 1, false),
+            ("a comment between objects", "% a 5", 2, false),
+            ("blanks behind an open stream", "\n  \n", 1, false),
+            ("the newest table", "xref\n6", 0, false),
+            ("the end of the file", "%%EOF\n\n", 0, false),
+            ("in an open stream", "abc", 0, true),
+            ("a part that was lost", "\0\0", 0, true),
+            ("a word between objects", "lost", 0, true),
+        ] {
+            let (mut pdf, mut entries) = start();
+            let older = put(&mut pdf, 5, 50);
+            entries.push(older);
+            let oldest = put_table(&mut pdf, &entries, "");
+            pdf = end(pdf, oldest).as_ref().to_vec();
+            let six = put(&mut pdf, 6, 60);
+            pdf.extend(b"\n \n% a 5 0 obj\n");
+            let seven = put(&mut pdf, 7, open);
+            pdf.extend(b"\n  \n");
+            let eight = put(&mut pdf, 8, 80);
+            pdf.extend([0; 20]);
+            let nine = put(&mut pdf, 9, 90);
+            pdf.extend(b"lost\n");
+            let right = [six, seven, eight, nine, put(&mut pdf, 3, 30)];
+            let table = |at| {
+                let mut pdf = pdf.clone();
+                let rows = [&right[..], &[(5, at)]].concat();
+                let newest = put_table(&mut pdf, &rows, &format!("/Prev {oldest}"));
+                let pdf = end(pdf, newest).as_ref().to_vec();
+                [&pdf[..], b"\n"].concat()
+            };
+            let at = pdf_find(&table(0), text) + skipped;
+            let found = match is_told {
+                true => doubted(older.1),
+                false => copy_at(older.1),
+            };
+            let xref = root_xref(table(at).into(), b"").unwrap();
+            assert_finds(&xref, &[(5, found)], name);
+        }
+    }
+
+    #[test]
+    fn a_table_that_is_a_byte_or_two_off_leaves_no_object_in_doubt() {
+        for off in [-2, -1, 1, 2] {
+            let (mut pdf, entries) = start();
+            let off_by = |rows: &[(usize, usize)]| {
+                let moved = rows.iter().map(|(n, at)| (*n, at.strict_add_signed(off)));
+                moved.collect::<Vec<_>>()
+            };
+            let older = [5, 15, 25, 115].map(|number| put(&mut pdf, number, number));
+            let oldest = put_table(&mut pdf, &off_by(&[&entries[..], &older].concat()), "");
+            pdf = end(pdf, oldest).as_ref().to_vec();
+            let newer = [5, 15].map(|number| put(&mut pdf, number, number * 10));
+            let more = format!("/Prev {oldest}");
+            let newest = put_table(&mut pdf, &off_by(&newer), &more);
+            let xref = open_at(pdf, newest);
+            let own = [&entries[..], &newer, &older[2..]].concat();
+            let own = own
+                .iter()
+                .map(|(number, at)| (*number as u32, copy_at(*at)));
+            assert_finds(&xref, &own.collect::<Vec<_>>(), &off.to_string());
+            let values = [Some(50), Some(150), Some(25), Some(115)];
+            assert_eq!(numbers(&xref, [5, 15, 25, 115]), values, "{off}");
+        }
+    }
+
+    #[test]
+    fn line_ends_changed_on_the_way_leave_what_is_not_packed_sure() {
+        let (mut pdf, mut entries) = start();
+        entries.push(put(&mut pdf, 5, 50));
+        let stream = "<< /Length 7 >>\nstream\nab\ncd\ne\nendstream";
+        entries.push(put(&mut pdf, 6, stream));
+        entries.push(put(&mut pdf, 8, members(&[(7, "70")])));
+        let newest = put_table(&mut pdf, &entries, "");
+        let pdf = end(pdf, newest);
+        let lines = pdf.as_ref().split(|byte| *byte == b'\n');
+        let pdf = lines.collect::<Vec<_>>().join(&b"\r\n"[..]);
+        assert!(root_xref(pdf.clone().into(), b"").is_err());
+        let xref = scan_of(pdf.clone());
+        for (number, _) in entries {
+            let at = pdf_find(&pdf, &format!("{number} 0 obj"));
+            assert_eq!(xref.find(id(number as u32)), copy_at(at), "{number}");
+        }
+        assert_eq!(numbers(&xref, [4, 5, 7]), [Some(40), Some(50), Some(70)]);
+        assert_eq!(raw(&xref, 6).as_deref(), Some(&b"ab\r\ncd\r\ne"[..]));
     }
 }
