@@ -63,20 +63,14 @@ impl Pdf {
         let password = password.as_bytes();
         let version = find_version(data.as_ref()).unwrap_or(PdfVersion::Pdf10);
         let xref = match root_xref(data.clone(), password) {
-            Ok(x) => x,
-            Err(e) => match e {
-                XRefError::Unknown => match fallback(data.clone(), password) {
-                    Ok(Some(xref)) => xref,
-                    Ok(None) => return Err(LoadPdfError::Invalid),
-                    Err(XRefError::Encryption(error)) => {
-                        return Err(LoadPdfError::Decryption(error));
-                    }
-                    Err(_) => return Err(LoadPdfError::Invalid),
-                },
-                XRefError::TooLarge => return Err(LoadPdfError::TooLarge),
-                XRefError::Encryption(e) => return Err(LoadPdfError::Decryption(e)),
-            },
+            Err(XRefError::Unknown) => fallback(data.clone(), password),
+            read => read,
         };
+        let xref = xref.map_err(|error| match error {
+            XRefError::Unknown => LoadPdfError::Invalid,
+            XRefError::TooLarge => LoadPdfError::TooLarge,
+            XRefError::Encryption(error) => LoadPdfError::Decryption(error),
+        })?;
         let xref = Arc::new(xref);
 
         let pages = CachedPages::new(xref.clone()).ok_or(LoadPdfError::Invalid)?;

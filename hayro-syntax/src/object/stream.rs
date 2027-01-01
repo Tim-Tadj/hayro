@@ -56,6 +56,24 @@ impl<'a> Stream<'a> {
         Self { dict, data }
     }
 
+    /// The stream whose dictionary `r` has just read.
+    pub(crate) fn behind(r: &mut Reader<'a>, dict: Dict<'a>) -> Option<Self> {
+        let mut file = r.clone();
+        let place = DataPlace::read(r, dict.get::<usize>(LENGTH), |start| {
+            // TODO: This search can take quadratic time in total when many streams with a wrong
+            // length have no `endstream` after them, or only a distant one.
+            let rest = file.range(start..file.len())?;
+            Some(start + find_needle(rest, END)?)
+        })?;
+        file.jump(place.start);
+        let data = file.read_bytes(place.end? - place.start)?;
+        let data_end = match place.is_open {
+            true => trim_trailing_ascii_whitespace(data),
+            false => data.len(),
+        };
+        Some(Self::new(&data[..data_end], dict))
+    }
+
     fn filters_and_params(&self) -> FiltersAndParams<'a> {
         let mut collected_filters = SmallVec::new();
         let mut collected_params = SmallVec::new();
@@ -276,11 +294,7 @@ impl<'a> Readable<'a> for Stream<'a> {
 
     fn read_indirect(r: &mut Reader<'a>, ctx: &ReaderContext<'a>) -> Option<Self> {
         let dict = r.read_with_context::<Dict<'_>>(ctx)?;
-        let offset = r.offset();
-        parse_proper(r, &dict).or_else(|| {
-            r.jump(offset);
-            parse_fallback(r, &dict)
-        })
+        Self::behind(r, dict)
     }
 }
 
@@ -343,44 +357,56 @@ impl FilterResult<'_> {
     }
 }
 
-fn parse_proper<'a>(r: &mut Reader<'a>, dict: &Dict<'a>) -> Option<Stream<'a>> {
-    let length = dict.get::<u32>(LENGTH)?;
+const END: &[u8] = b"endstream";
 
-    r.skip_white_spaces_and_comments();
-    r.forward_tag(b"stream")?;
-    skip_blanks_before_eol(r);
-    r.forward_tag(b"\n")
-        .or_else(|| r.forward_tag(b"\r\n"))
-        .or_else(|| r.forward_tag(b"\r"))?;
-    let data = r.read_bytes(length as usize)?;
-    r.skip_white_spaces();
-    r.forward_tag(b"endstream")?;
-
-    Some(Stream::new(data, dict.clone()))
+/// Where the data of a stream is in the file.
+pub(crate) struct DataPlace {
+    pub(crate) start: usize,
+    /// `None` if no `endstream` follows, so that the stream can't be read.
+    pub(crate) end: Option<usize>,
+    /// Whether the length of the stream doesn't lead to its end.
+    pub(crate) is_open: bool,
 }
 
-fn parse_fallback<'a>(r: &mut Reader<'a>, dict: &Dict<'a>) -> Option<Stream<'a>> {
-    r.skip_white_spaces_and_comments();
-    r.forward_tag(b"stream")?;
-    skip_blanks_before_eol(r);
+impl DataPlace {
+    /// Reads from behind the dictionary of a stream to behind its end. That is where `length` leads,
+    /// or else where `find_end` finds it, which starts at the data.
+    pub(crate) fn read(
+        r: &mut Reader<'_>,
+        length: Option<usize>,
+        find_end: impl FnOnce(usize) -> Option<usize>,
+    ) -> Option<Self> {
+        r.skip_white_spaces_and_comments();
+        r.forward_tag(b"stream")?;
+        while matches!(r.peek_byte(), Some(b' ' | b'\t')) {
+            r.read_byte();
+        }
+        // The last is technically not allowed, but there is no reason to not try it.
+        let ends_line = [&b"\n"[..], b"\r\n", b"\r"];
+        ends_line.iter().find_map(|end| r.forward_tag(end))?;
 
-    r.forward_tag(b"\n")
-        .or_else(|| r.forward_tag(b"\r\n"))
-        // Technically not allowed, but no reason to not try it.
-        .or_else(|| r.forward_tag(b"\r"))?;
-
-    // TODO: This search can take quadratic time in total when many streams with a wrong length
-    // have no `endstream` after them, or only a distant one.
-    let tail = r.tail()?;
-    let endstream_offset = find_needle(tail, b"endstream")?;
-    let data_end = trim_trailing_ascii_whitespace(&tail[..endstream_offset]);
-    let data = tail.get(..data_end)?;
-
-    r.read_bytes(endstream_offset)?;
-    r.skip_white_spaces();
-    r.forward_tag(b"endstream")?;
-
-    Some(Stream::new(data, dict.clone()))
+        let start = r.offset();
+        let left = r.len() - start;
+        if let Some(length) = length.filter(|length| *length <= left) {
+            r.jump(start + length);
+            r.skip_white_spaces();
+            if r.forward_tag(END).is_some() {
+                let end = Some(start + length);
+                return Some(Self {
+                    start,
+                    end,
+                    is_open: false,
+                });
+            }
+        }
+        let end = find_end(start);
+        r.jump(end.map_or(start, |end| end + END.len()));
+        Some(Self {
+            start,
+            end,
+            is_open: true,
+        })
+    }
 }
 
 fn trim_trailing_ascii_whitespace(data: &[u8]) -> usize {
@@ -415,12 +441,6 @@ impl<'a> ObjectRefLike<'a> for Stream<'a> {
             Object::Stream(stream) => Some(stream),
             _ => None,
         }
-    }
-}
-
-fn skip_blanks_before_eol(r: &mut Reader<'_>) {
-    while matches!(r.peek_byte(), Some(b' ' | b'\t')) {
-        r.read_byte();
     }
 }
 
