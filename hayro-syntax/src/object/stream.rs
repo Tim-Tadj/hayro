@@ -11,6 +11,7 @@ use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt, Skippable};
 use crate::trivia::is_white_space_character;
 use crate::util::find_needle;
+use crate::xref::headers;
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::fmt::{Debug, Display, Formatter};
@@ -58,20 +59,17 @@ impl<'a> Stream<'a> {
 
     /// The stream whose dictionary `r` has just read.
     pub(crate) fn behind(r: &mut Reader<'a>, dict: Dict<'a>) -> Option<Self> {
-        let mut file = r.clone();
-        let place = DataPlace::read(r, dict.get::<usize>(LENGTH), |start| {
-            // TODO: This search can take quadratic time in total when many streams with a wrong
-            // length have no `endstream` after them, or only a distant one.
-            let rest = file.range(start..file.len())?;
-            Some(start + find_needle(rest, END)?)
-        })?;
-        file.jump(place.start);
-        let data = file.read_bytes(place.end? - place.start)?;
-        let data_end = match place.is_open {
-            true => trim_trailing_ascii_whitespace(data),
-            false => data.len(),
-        };
-        Some(Self::new(&data[..data_end], dict))
+        let place = DataPlace::read(r, dict.get::<usize>(LENGTH))?;
+        let mut data = r.range(place.start..place.end)?;
+        if place.is_open {
+            data = &data[..trim_trailing_ascii_whitespace(data)];
+        }
+        if place.is_torn
+            && let Some(before) = data.strip_suffix(b"endobj")
+        {
+            data = &before[..trim_trailing_ascii_whitespace(before)];
+        }
+        Some(Self::new(data, dict))
     }
 
     fn filters_and_params(&self) -> FiltersAndParams<'a> {
@@ -362,20 +360,22 @@ const END: &[u8] = b"endstream";
 /// Where the data of a stream is in the file.
 pub(crate) struct DataPlace {
     pub(crate) start: usize,
-    /// `None` if no `endstream` follows, so that the stream can't be read.
-    pub(crate) end: Option<usize>,
+    pub(crate) end: usize,
     /// Whether the length of the stream doesn't lead to its end.
     pub(crate) is_open: bool,
+    /// Whether it has no end of its own. Its data then goes on to the next object.
+    pub(crate) is_torn: bool,
 }
 
 impl DataPlace {
+    /// Whether a stream that was read up to the end of `read` is torn.
+    pub(crate) fn is_torn(read: &[u8]) -> bool {
+        !read.ends_with(END)
+    }
+
     /// Reads from behind the dictionary of a stream to behind its end. That is where `length` leads,
-    /// or else where `find_end` finds it, which starts at the data.
-    pub(crate) fn read(
-        r: &mut Reader<'_>,
-        length: Option<usize>,
-        find_end: impl FnOnce(usize) -> Option<usize>,
-    ) -> Option<Self> {
+    /// or else the first `endstream` before the next plain header.
+    pub(crate) fn read(r: &mut Reader<'_>, length: Option<usize>) -> Option<Self> {
         r.skip_white_spaces_and_comments();
         r.forward_tag(b"stream")?;
         while matches!(r.peek_byte(), Some(b' ' | b'\t')) {
@@ -386,26 +386,37 @@ impl DataPlace {
         ends_line.iter().find_map(|end| r.forward_tag(end))?;
 
         let start = r.offset();
+        let place = |end, is_open, is_torn| Self {
+            start,
+            end,
+            is_open,
+            is_torn,
+        };
         let left = r.len() - start;
         if let Some(length) = length.filter(|length| *length <= left) {
             r.jump(start + length);
             r.skip_white_spaces();
             if r.forward_tag(END).is_some() {
-                let end = Some(start + length);
-                return Some(Self {
-                    start,
-                    end,
-                    is_open: false,
-                });
+                return Some(place(start + length, false, false));
             }
         }
-        let end = find_end(start);
-        r.jump(end.map_or(start, |end| end + END.len()));
-        Some(Self {
-            start,
-            end,
-            is_open: true,
-        })
+
+        let data = r.range(start..r.len())?;
+        // Header by header, so that no other stream searches the same part of the file.
+        let mut searched = 0;
+        for header in headers(data) {
+            if find_needle(&data[searched..header.offset], END).is_some() {
+                break;
+            }
+            searched = header.offset;
+            if header.is_plain {
+                r.jump(start + searched);
+                return Some(place(start + searched, true, true));
+            }
+        }
+        let end = find_needle(&data[searched..], END).map(|end| start + searched + end);
+        r.jump(end.map_or(r.len(), |end| end + END.len()));
+        Some(place(end.unwrap_or(r.len()), true, end.is_none()))
     }
 }
 
