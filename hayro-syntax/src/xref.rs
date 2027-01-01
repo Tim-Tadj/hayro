@@ -742,8 +742,9 @@ impl<'a> Scan<'a> {
             let decryptor = match decryptor_for(trailer, bytes, &newest, password) {
                 Ok(decryptor) => decryptor,
                 Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
+                    // One in doubt may be another file's.
+                    if !trailer.in_doubt || fallback_trailer.is_none() {
+                        first_error.get_or_insert(error);
                     }
                     continue;
                 }
@@ -785,8 +786,7 @@ impl<'a> Scan<'a> {
             }
         }
 
-        if encrypted
-            && fallback_trailer.is_none()
+        if chosen.is_none()
             && let Some(error) = first_error
         {
             return Err(XRefError::Encryption(error));
@@ -3032,20 +3032,22 @@ mod tests {
     fn a_linearized_file_with_a_lost_table_asks_for_its_password() {
         let mut data =
             std::fs::read("../tests/pdfs/custom/password_encrypted_aes_256.pdf").unwrap();
-        let end = findr_needle(&data, b"startxref").unwrap();
-        data.truncate(end);
+        data.truncate(findr_needle(&data, b"startxref").unwrap());
         // Such a file ends with the trailer of its second part, which names no root and no key.
-        data.extend_from_slice(b"trailer\n<< /Size 9 >>\nstartxref\n1\n%%EOF\n");
-        let open = |password| crate::pdf::Pdf::new_with_password(data.clone(), password);
-        for wrong in ["", "wrong"] {
-            assert!(matches!(
-                open(wrong),
-                Err(crate::pdf::LoadPdfError::Decryption(
-                    DecryptionError::PasswordProtected
-                ))
-            ));
+        for more in ["", " /Root 900 0 R"] {
+            let end = format!("trailer\n<< /Size 9{more} >>\nstartxref\n1\n%%EOF\n");
+            let data = [&data[..], end.as_bytes()].concat();
+            let open = |password| crate::pdf::Pdf::new_with_password(data.clone(), password);
+            for wrong in ["", "wrong"] {
+                assert!(matches!(
+                    open(wrong),
+                    Err(crate::pdf::LoadPdfError::Decryption(
+                        DecryptionError::PasswordProtected
+                    ))
+                ));
+            }
+            assert_eq!(open("testpw").unwrap().pages().len(), 1);
         }
-        assert_eq!(open("testpw").unwrap().pages().len(), 1);
     }
 
     #[test]
