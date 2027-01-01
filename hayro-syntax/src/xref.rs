@@ -846,6 +846,11 @@ impl Copies {
         rest[..len].iter().map(|index| self.at(*index))
     }
 
+    /// Where the copy of the object is that counts most, whether or not it can be read.
+    fn highest(&self, id: ObjectIdentifier) -> Option<EntryType> {
+        self.of(id).next_back().map(Copy::entry)
+    }
+
     fn ids(&self) -> impl Iterator<Item = ObjectIdentifier> {
         let same = |a: &u32, b: &u32| self.at(*a).id == self.at(*b).id;
         let copies = self.by_id.chunk_by(same);
@@ -1062,9 +1067,9 @@ impl XRef {
     /// its bytes could be the rest of an array in this one.
     pub fn packed_object_data(&self, id: ObjectIdentifier) -> Option<&[u8]> {
         let ctx = ReaderContext::new(self, false);
-        let (stream, index) = self.look::<Null>(id, &ctx).0.place()?.packed()?;
-        let stream = self.object_stream(stream)?;
-        (stream.obj_number(index)? == id.obj_number).then(|| stream.member_data(index))?
+        let entry = self.look::<Null>(id, &ctx).0.place()?;
+        let (stream, index) = self.member(id, entry)?;
+        stream.member_data(index)
     }
 
     /// Where the newest copy of each object stands, whether or not it can be read, so that
@@ -1083,10 +1088,7 @@ impl XRef {
             for (id, entry) in rows {
                 let leads_there = match *entry {
                     EntryType::Normal(offset) => header_at(data, offset) == Some(*id),
-                    _ => entry.packed().is_some_and(|(stream, index)| {
-                        let stream = self.object_stream(stream);
-                        stream.and_then(|stream| stream.obj_number(index)) == Some(id.obj_number)
-                    }),
+                    _ => self.member(*id, *entry).is_some(),
                 };
                 if leads_there {
                     places.push((*id, self.place(*entry)));
@@ -1094,7 +1096,7 @@ impl XRef {
                 }
                 let (found, _) = self.look::<Null>(*id, &ctx);
                 let newest = match found {
-                    Found::Scanned { .. } => self.copies()?.of(*id).next_back().map(Copy::entry),
+                    Found::Scanned { .. } => self.copies()?.highest(*id),
                     _ => None,
                 };
                 if let Some(entry) = newest.or(found.place()) {
@@ -1111,7 +1113,7 @@ impl XRef {
                 let is_listed = meant.is_some_and(|meant| {
                     rows.contains_key(&id) || !meant.is_in_doubt(id.obj_number)
                 });
-                if !is_listed && let Some(newest) = copies.of(id).next_back().map(Copy::entry) {
+                if !is_listed && let Some(newest) = copies.highest(id) {
                     places.push((id, self.place(newest)));
                 }
             }
@@ -1265,7 +1267,7 @@ impl XRef {
         for copy in of_id().filter(|copy| copy.readable) {
             let entry = copy.entry();
             if let Some(read) = self.read_at(id, entry, ctx) {
-                // A newer one that counts as much can't be read, or else that one is in doubt.
+                // Each newer one can't be read, or counts less as it is in doubt.
                 let newer_unread = doubted
                     || read.newer_unread
                     || of_id().any(|other| other.offset > copy.offset)
@@ -1277,7 +1279,7 @@ impl XRef {
                 return (found, read.object);
             }
         }
-        match copies.of(id).next_back().map(Copy::entry) {
+        match copies.highest(id) {
             None if !copies.may_be_unread_after(id.gen_number, None) => (Found::Nothing, None),
             newest => (Found::Lost(newest), None),
         }
@@ -1372,14 +1374,7 @@ impl XRef {
                 (object, is_whole, false)
             }
             _ => {
-                let (stream, index) = entry.packed()?;
-                if stream == ObjectStreamKey::Number(id.obj_number) {
-                    return None;
-                }
-                let stream = self.object_stream(stream)?;
-                if stream.obj_number(index) != Some(id.obj_number) {
-                    return None;
-                }
+                let (stream, index) = self.member(id, entry)?;
                 let mut ctx = ctx.clone();
                 ctx.parent_chain_push(id);
                 ctx.set_obj_number(id);
@@ -1393,6 +1388,16 @@ impl XRef {
             object,
             newer_unread,
         })
+    }
+
+    /// The object stream that `entry` leads into, and the index there, if that is this object.
+    fn member(&self, id: ObjectIdentifier, entry: EntryType) -> Option<(&ObjectStream, u32)> {
+        let (stream, index) = entry.packed()?;
+        if stream == ObjectStreamKey::Number(id.obj_number) {
+            return None;
+        }
+        let stream = self.object_stream(stream)?;
+        (stream.obj_number(index) == Some(id.obj_number)).then_some((stream, index))
     }
 
     /// The object at `offset`, whatever its number.
@@ -1612,9 +1617,10 @@ impl Table {
         }
     }
 
-    /// The newest copy of each object that can be read.
+    /// Of the copies of each object that can be read, the one that counts most.
     fn of_copies(copies: Copies) -> Self {
-        let readable = copies.in_file_order.iter().filter(|copy| copy.readable);
+        let by_rank = copies.by_id.iter().map(|index| copies.at(*index));
+        let readable = by_rank.filter(|copy| copy.readable);
         Self {
             rows: readable.map(|copy| (copy.id, copy.entry())).collect(),
             by_scan: true,
