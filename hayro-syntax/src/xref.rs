@@ -1103,8 +1103,9 @@ impl XRef {
     }
 
     /// Where the newest copy of each object stands, whether or not it can be read, so that
-    /// [`Self::find`] may give another. `None` if an object stream can't be read that may hold
-    /// objects that nothing else lists.
+    /// [`Self::find`] may give another. One behind a stream with a wrong length counts only without
+    /// others. `None` if an object stream can't be read that may hold objects that nothing else
+    /// lists.
     pub fn object_places(&self) -> Option<Vec<(ObjectIdentifier, ObjectPlace)>> {
         let Inner::Some(repr) = &self.0 else {
             return None;
