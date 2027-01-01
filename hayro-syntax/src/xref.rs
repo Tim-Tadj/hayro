@@ -142,6 +142,11 @@ fn value_starts(after: &[u8]) -> bool {
     }
 }
 
+/// Whether an object's value is at `at`, not the end of the object, garbage or the next object.
+fn is_value(data: &[u8], at: usize) -> bool {
+    value_starts(&data[at..]) && header_at(data, at).is_none()
+}
+
 /// Every header outside a comment, in file order. Between objects each counts, in the text of one
 /// only the plain ones.
 fn candidates(data: &[u8]) -> Vec<Header> {
@@ -261,8 +266,7 @@ fn value_at(data: &[u8], offset: usize, id: ObjectIdentifier) -> Option<Reader<'
     reader.jump(offset);
     reader.read_without_context::<ObjectIdentifier>()?;
     reader.skip_white_spaces_and_comments();
-    let at = reader.offset();
-    (value_starts(&data[at..]) && header_at(data, at).is_none()).then_some(reader)
+    is_value(data, reader.offset()).then_some(reader)
 }
 
 /// `last` is where the last header of each object is, and `last_end` the last `endstream`.
@@ -915,72 +919,74 @@ impl XRef {
         let Inner::Some(repr) = &self.0 else {
             return None;
         };
-        let (table, data) = (&repr.table, repr.data.get().as_ref());
-        let meant = table.meant_by_any(data);
-        let rows = meant.map_or(&table.rows, |meant| &meant.rows);
-        let mut places = vec![];
-        if !table.by_scan {
-            let ctx = ReaderContext::new(self, false);
-            for (id, entry) in rows {
-                let leads_there = match *entry {
-                    EntryType::Normal(offset) => header_at(data, offset) == Some(*id),
-                    _ => self.member(*id, *entry).is_some(),
-                };
-                if leads_there {
-                    places.push((*id, self.place(*entry)));
-                    continue;
-                }
-                let (found, _) = self.look(*id, &ctx);
-                let newest = match found {
-                    Found::Scanned { .. } => self.copies()?.highest(*id),
-                    _ => found.place(),
-                };
-                if let Some(entry) = newest {
-                    places.push((*id, self.place(entry)));
-                }
-            }
+        let data = repr.data.get().as_ref();
+        let (entries, are_all) = self.entries();
+        if !are_all {
+            return None;
         }
-        if table.by_scan || meant.is_some_and(|meant| meant.is_open) {
-            let copies = self.copies()?;
-            if copies.last_unread_stream.is_some() {
-                return None;
-            }
-            for id in copies.ids() {
-                let is_listed = meant.is_some_and(|meant| {
-                    rows.contains_key(&id) || !meant.is_in_doubt(id.obj_number)
-                });
-                if !is_listed && let Some(newest) = copies.highest(id) {
-                    places.push((id, self.place(newest)));
-                }
-            }
+        let ctx = ReaderContext::new(self, false);
+        let mut places = vec![];
+        for (id, entry) in entries {
+            let leads_there = match entry {
+                EntryType::Normal(offset) => header_at(data, offset) == Some(id),
+                _ => self.member(id, entry).is_some(),
+            };
+            let newest = match leads_there {
+                true => Some(entry),
+                false => match self.look(id, &ctx).0 {
+                    Found::Scanned { .. } => self.copies()?.highest(id),
+                    found => found.place(),
+                },
+            };
+            places.extend(newest.map(|entry| (id, self.place(entry))));
         }
         Some(places)
     }
 
-    pub(crate) fn objects(&self) -> impl IntoIterator<Item = Object<'_>> + '_ {
+    /// Every object that the file has or may have, each with its row, or without a row with the copy
+    /// that counts most. And whether these are all.
+    fn entries(&self) -> (Vec<(ObjectIdentifier, EntryType)>, bool) {
         let Inner::Some(repr) = &self.0 else {
-            unimplemented!();
+            return (vec![], false);
         };
-        let meant = repr.table.meant_by_any(repr.data.get().as_ref());
-        let rows = meant.map_or(&repr.table.rows, |meant| &meant.rows);
-        let place = |entry| match entry {
-            EntryType::Normal(offset) => (offset, 0),
-            EntryType::StreamCopy(offset, index) => (offset, index),
+        let table = &repr.table;
+        let meant = table.meant_by_any(repr.data.get().as_ref());
+        let rows = meant.map_or(&table.rows, |meant| &meant.rows);
+        let mut entries: Vec<_> = (rows.iter().filter(|_| !table.by_scan))
+            .map(|(id, entry)| (*id, *entry))
+            .collect();
+        if !table.by_scan && !meant.is_some_and(|meant| meant.is_open) {
+            return (entries, true);
+        }
+        let copies = table.copies(repr.data.get(), &repr.password);
+        let is_listed = |id: &ObjectIdentifier| {
+            meant.is_some_and(|meant| rows.contains_key(id) || !meant.is_in_doubt(id.obj_number))
+        };
+        let others = copies.ids().filter(|id| !is_listed(id));
+        entries.extend(others.filter_map(|id| Some((id, copies.highest(id)?))));
+        (entries, copies.last_unread_stream.is_none())
+    }
+
+    /// Every object that can be read, also one that only may be in the file.
+    pub(crate) fn objects(&self) -> impl IntoIterator<Item = Object<'_>> + '_ {
+        let (mut entries, _) = self.entries();
+        let offsets: FxHashMap<_, _> = (entries.iter())
+            .filter_map(|(id, entry)| match entry {
+                EntryType::Normal(offset) => Some((*id, *offset)),
+                _ => None,
+            })
+            .collect();
+        entries.sort_by_key(|(_, entry)| match entry {
+            EntryType::Normal(offset) => (*offset, 0),
+            EntryType::StreamCopy(offset, index) => (*offset, *index),
             EntryType::ObjStream(stream, index) => {
-                match rows.get(&ObjectIdentifier::new(stream, 0)) {
-                    Some(EntryType::Normal(offset)) => (*offset, index),
-                    _ => (usize::MAX, 0),
+                match offsets.get(&ObjectIdentifier::new(*stream, 0)) {
+                    Some(offset) => (*offset, *index),
+                    None => (usize::MAX, 0),
                 }
             }
-        };
-        let mut elements: Vec<_> = rows
-            .iter()
-            .map(|(id, entry)| (*id, place(*entry)))
-            .collect();
-        elements.sort_by_key(|(_, place)| *place);
-        elements
-            .into_iter()
-            .filter_map(|(id, _)| self.get::<Object<'_>>(id))
+        });
+        (entries.into_iter()).filter_map(|(id, _)| self.get::<Object<'_>>(id))
     }
 
     fn copies(&self) -> Option<&Copies> {
@@ -2299,7 +2305,7 @@ impl ObjectStream {
     fn value(&self, index: u32) -> Option<Reader<'_>> {
         let range = self.members.get(index as usize)?.1.clone()?;
         let data = &self.data[range];
-        value_starts(data).then(|| Reader::new(data))
+        is_value(data, 0).then(|| Reader::new(data))
     }
 
     fn member_data(&self, index: u32) -> Option<&[u8]> {
@@ -3196,22 +3202,54 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_loses_an_object_without_a_value() {
-        for (name, damaged) in [
-            ("garbage", "4 0 obj ]\nendobj\n"),
-            ("empty", "4 0 obj endobj\n"),
-        ] {
-            let pdf = scanned(&format!("{SCAN_HEAD}{damaged}"));
-            let at = ObjectPlace::Offset(pdf_find(pdf.data().as_ref(), "4 0 obj"));
-            assert_eq!(pdf.xref().find(id(4)), Found::Lost(Some(at)), "{name}");
-
-            let pdf = scanned(&format!("{SCAN_HEAD}4 0 obj\n41\nendobj\n{damaged}"));
-            assert_eq!(pdf.xref().get::<u32>(id(4)), Some(41), "{name}");
-            let found = Found::Scanned {
-                place: at,
-                newer_unread: true,
-            };
-            assert_eq!(pdf.xref().find(id(4)), found, "{name}");
+    fn an_object_without_a_value_reads_nowhere() {
+        for value in ["", "]", "6 0 obj\n60"] {
+            let plain = format!("5 0 obj\n{value}\nendobj\n");
+            let packed = format!("9 0 obj\n{}\nendobj\n", members(&[(5, value), (8, "80")]));
+            for (older, object) in [
+                ("", &plain),
+                ("", &packed),
+                ("5 0 obj\n50\nendobj\n", &plain),
+                ("5 0 obj\n50\nendobj\n", &packed),
+            ] {
+                let name = format!("{object:?} after {older:?}");
+                let pdf =
+                    format!("%PDF-1.7\n{SCAN_HEAD}{older}{object}trailer\n<< /Root 1 0 R >>\n");
+                let at = pdf_find(pdf.as_bytes(), object);
+                let mut rows: Vec<_> = (1..=3)
+                    .map(|n| (n, pdf_find(pdf.as_bytes(), &format!("{n} 0 obj"))))
+                    .map(|(n, at)| (n, EntryType::Normal(at)))
+                    .collect();
+                let place = match *object == plain {
+                    true => {
+                        rows.push((5, EntryType::Normal(at)));
+                        ObjectPlace::Offset(at)
+                    }
+                    false => {
+                        rows.push((9, EntryType::Normal(at)));
+                        rows.push((5, EntryType::ObjStream(9, 0)));
+                        ObjectPlace::Packed {
+                            stream: 9,
+                            index: 0,
+                        }
+                    }
+                };
+                let (expected, shown) = match older {
+                    "" => (Found::Lost(Some(place)), None),
+                    _ => (doubted(pdf_find(pdf.as_bytes(), older)), Some(50)),
+                };
+                for xref in [
+                    scan_of(pdf.clone().into_bytes()),
+                    with_rows(pdf.clone(), rows),
+                ] {
+                    let name = format!("{name}, by a scan: {}", xref.is_rebuilt());
+                    assert_eq!(xref.find(id(5)), expected, "{name}");
+                    assert_eq!(numbers(&xref, [5]), [shown], "{name}");
+                    let places = xref.object_places().unwrap();
+                    assert!(places.contains(&(id(5), place)), "{name}");
+                    assert!(!xref.is_sound(), "{name}");
+                }
+            }
         }
     }
 
@@ -4492,7 +4530,7 @@ mod tests {
                 ObjectPlace::Offset(offset) => (*offset, id.obj_number),
                 _ => (usize::MAX, id.obj_number),
             });
-            let ids: Vec<_> = places.into_iter().map(|(id, _)| id).collect();
+            let ids: Vec<_> = places.iter().map(|(id, _)| *id).collect();
             for id in &ids {
                 forward.get::<Object<'_>>(*id);
             }
@@ -4503,6 +4541,14 @@ mod tests {
             for id in ids.into_iter().chain([id(highest + 1)]) {
                 let alone = open();
                 let expected = alone.look_up(id);
+                let listed = places.iter().filter(|(listed, _)| *listed == id);
+                let listed: Vec<_> = listed.map(|(_, place)| *place).collect();
+                match expected.0 {
+                    Found::Scanned {
+                        newer_unread: true, ..
+                    } => assert_eq!(listed.len(), 1, "{name}, {id:?}"),
+                    found => assert!(found.place().into_iter().eq(listed), "{name}, {id:?}"),
+                }
                 for (order, xref) in [
                     ("alone", &alone),
                     ("forward", &forward),
@@ -4595,6 +4641,7 @@ mod tests {
             assert!(places.contains(&(id(number), place)), "{number}");
         }
         assert_eq!(numbers(&xref, [6, 7, 8]), [Some(60), Some(70), Some(80)]);
+        assert_eq!(xref.packed_object_data(id(7)), Some(&b"70 "[..]));
     }
 
     #[test]
@@ -4847,6 +4894,26 @@ mod tests {
         let newest = put_table(&mut newer, &[(13, old(13))], &format!("/Prev {second}"));
         let expected = [(12, doubted(old(12))), (13, row(old(13)))];
         check("under a newer section", newer, newest, &expected);
+    }
+
+    #[test]
+    fn pages_without_their_tree_are_found_also_in_doubt() {
+        let (mut pdf, mut entries) = start();
+        let page =
+            |width| format!("<< /Type /Page /MediaBox [0 0 {width} {width}] /Contents 4 0 R >>");
+        entries.push(put(&mut pdf, 2, "<< /Type /Pages >>"));
+        entries
+            .extend([(5, 50), (6, 60)].map(|(number, width)| put(&mut pdf, number, page(width))));
+        entries.remove(1);
+        let oldest = put_table(&mut pdf, &entries, "");
+        let [seven, eight] = [7, 8].map(|number| put(&mut pdf, number, page(number * 10)).1);
+        // Written as 6 and 7, beside a row that nobody knows the object of.
+        let rows: [(_, &[_]); 2] = [(6, &[Some(seven), Some(eight)]), (12, &[None])];
+        let newest = put_rows(&mut pdf, &rows, 1, &format!("/Prev {oldest}"));
+        let pdf = crate::pdf::Pdf::new(end(pdf, newest)).unwrap();
+        assert!(!pdf.xref().is_rebuilt());
+        let widths = pdf.pages().iter().map(|page| page.media_box().x1);
+        assert_eq!(widths.collect::<Vec<_>>(), [50.0, 60.0, 70.0, 80.0]);
     }
 
     #[test]
