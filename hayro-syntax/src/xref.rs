@@ -279,23 +279,37 @@ fn extent(
     let ctx = ReaderContext::dummy();
     let mut reader = value_at(data, header.offset, header.id)?;
     let mut stream = reader.clone();
-    if let Some(dict) = stream.read_with_context::<Dict<'_>>(&ctx)
-        && let length = length_by(&dict, data, last).or_else(|| dict.get(LENGTH))
-        && let Some(place) = DataPlace::read(&mut stream, length, |start| {
-            last_end.filter(|end| *end >= start)
-        })
-    {
-        stream.skip_white_spaces();
-        stream.forward_tag(b"endobj");
-        return Some(Extent {
-            is_whole: place.end.is_some(),
-            past: match place.is_open {
-                true => place.start,
-                false => stream.offset(),
-            },
-            text: place.start,
-            is_open: place.is_open,
-        });
+    if let Some(dict) = stream.read_with_context::<Dict<'_>>(&ctx) {
+        let length = length_by(&dict, data, last).or_else(|| dict.get(LENGTH));
+        let end_from = |start: usize| last_end.filter(|end| *end >= start);
+        let mut again = stream.clone();
+        if let Some(place) = DataPlace::read(&mut stream, length, end_from) {
+            // A length header inside the data it measures is no copy's evidence.
+            let quoted = dict
+                .get_ref(LENGTH)
+                .and_then(|len_id| last.get(&len_id.into()))
+                .is_some_and(|at| {
+                    length.is_some_and(|len| *at >= place.start && *at < place.start + len)
+                });
+            let (place, stream) = match quoted {
+                true => match DataPlace::read(&mut again, None, end_from) {
+                    Some(place) => (place, &mut again),
+                    None => (place, &mut stream),
+                },
+                false => (place, &mut stream),
+            };
+            stream.skip_white_spaces();
+            stream.forward_tag(b"endobj");
+            return Some(Extent {
+                is_whole: place.end.is_some(),
+                past: match place.is_open {
+                    true => place.start,
+                    false => stream.offset(),
+                },
+                text: place.start,
+                is_open: place.is_open,
+            });
+        }
     }
     reader.read_indirect::<Object<'_>>(&ctx)?;
     reader.skip_white_spaces_and_comments();
@@ -1142,6 +1156,7 @@ impl XRef {
             if let Some(read) = self.read_at(id, entry, ctx) {
                 newer_unread |= read.newer_unread
                     || copies.is_questioned(copy)
+                    || copy.is_open && read.length_confirmed
                     || copies.may_be_unread_after(id.gen_number, Some(copy.offset));
                 let found = Found::Scanned {
                     place: entry,
@@ -1244,11 +1259,51 @@ impl XRef {
             EntryType::Normal(_) => value.clone().read_indirect(&ctx)?,
             _ => value.clone().read_with_context(&ctx)?,
         };
+        // A stream's end is only as certain as the object its length is borrowed from: the
+        // scan reads that length at the last header of its number, a look-up wherever it counts.
+        let mut newer_unread = newer_unread;
+        let mut length_confirmed = false;
+        if let Object::Stream(stream) = &object
+            && let Some(len_id) = stream.dict().get_ref(LENGTH).map(ObjectIdentifier::from)
+        {
+            let (len_found, len_read) = self.look(len_id, &ctx);
+            let resolved = len_read.and_then(|read| read.object.cast::<usize>());
+            // Only a scan already made may testify; a row read makes none.
+            let built = match &self.0 {
+                Inner::Some(repr) => repr.table.copies.get(),
+                Inner::Dummy => None,
+            };
+            let highest = built.and_then(|copies| copies.highest_readable(len_id));
+            let plain_value = built.and_then(|copies| {
+                let (unread, readable) = copies.of(len_id);
+                unread
+                    .iter()
+                    .chain(readable)
+                    .filter(|copy| copy.packed.is_none())
+                    .max_by_key(|copy| copy.offset)
+                    .and_then(|copy| self.read_at(len_id, copy.entry(), &ctx))
+                    .and_then(|read| read.object.cast::<usize>())
+            });
+            let questioned = matches!(len_found, Found::Scanned { newer_unread: true, .. })
+                || built.is_some_and(|copies| {
+                    highest.is_some_and(|copy| copies.is_questioned(copy))
+                })
+                || built.is_some() && plain_value != resolved;
+            newer_unread |= questioned;
+            length_confirmed = resolved.is_some_and(|len| {
+                let mut probe = value.clone();
+                probe.read_with_context::<Dict<'_>>(&ctx).is_some_and(|_| {
+                    DataPlace::read(&mut probe, Some(len), |_| None)
+                        .is_some_and(|place| !place.is_open)
+                })
+            });
+        }
         Some(ReadObject {
             object,
             value,
             ctx,
             newer_unread,
+            length_confirmed,
         })
     }
 
@@ -1563,6 +1618,8 @@ struct ReadObject<'a> {
     ctx: ReaderContext<'a>,
     /// Whether it is in an object stream with a newer copy that can't be read.
     newer_unread: bool,
+    /// Whether a borrowed length led to this stream's end.
+    length_confirmed: bool,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -5219,6 +5276,75 @@ mod tests {
                 let name = format!("{length} {filter}");
                 assert_finds(&open_at(pdf, newest), &[(5, found.unwrap_or(lost))], &name);
             }
+        }
+    }
+
+    #[test]
+    fn a_stream_whose_length_is_doubted_says_so() {
+        // The stream's data, with an `endstream` word after two bytes.
+        let data = "ABendstreamCDEFGH";
+        let body = format!("<< /Length 7 0 R >>\nstream\n{data}\nendstream");
+        for (name, build) in [
+            ("no row for the length", 0),
+            ("the last length copy is garbage", 1),
+            ("the length is packed with a wrong value", 2),
+            ("the right length is quoted in the data", 3),
+        ] {
+            let (mut pdf, mut entries) = start();
+            let wrong = entries[1].1;
+            let stream = match build {
+                3 => {
+                    entries.push(put(&mut pdf, 7, "2"));
+                    let quoted = "ABendstream\n7 0 obj\n36\nendobj\nCDEFGH";
+                    assert_eq!(quoted.len(), 36);
+                    put(
+                        &mut pdf,
+                        6,
+                        format!("<< /Length 7 0 R >>\nstream\n{quoted}\nendstream"),
+                    )
+                }
+                _ => put(&mut pdf, 6, &body),
+            };
+            match build {
+                0 => {
+                    put(&mut pdf, 7, "17");
+                }
+                1 => {
+                    entries.push(put(&mut pdf, 7, "2"));
+                    put(&mut pdf, 7, "@@@@");
+                }
+                2 => {
+                    entries.push((7, wrong));
+                    put(&mut pdf, 7, "17");
+                    let packed_body = "7 0 2";
+                    put(
+                        &mut pdf,
+                        9,
+                        format!(
+                            "<< /Type /ObjStm /N 1 /First 4 /Length {} >>\nstream\n{packed_body}\nendstream",
+                            packed_body.len()
+                        ),
+                    );
+                }
+                _ => {}
+            }
+            entries.push((6, wrong));
+            let newest = put_table(&mut pdf, &entries, "");
+            let xref = open_at(pdf, newest);
+            let found = xref.find(id(6));
+            assert!(
+                matches!(
+                    found,
+                    Found::Scanned {
+                        newer_unread: true,
+                        ..
+                    }
+                ),
+                "{name}: {found:?}"
+            );
+            let _ = stream;
+            let raw = xref.get::<Stream<'_>>(id(6)).map(|stream| stream.raw_data().into_owned());
+            assert_eq!(raw.as_deref(), Some(b"AB".as_slice()), "{name}");
         }
     }
 
