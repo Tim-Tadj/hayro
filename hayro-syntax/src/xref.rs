@@ -932,6 +932,13 @@ impl XRef {
         self.placed(self.look(id, &ReaderContext::new(self, false)).0)
     }
 
+    /// Whether the copy that [`Self::find`] gives is a stream without an end, or in one. No row can
+    /// make such a copy certain.
+    pub fn is_torn(&self, id: ObjectIdentifier) -> bool {
+        let (_, object) = self.look(id, &ReaderContext::new(self, false));
+        object.is_some_and(|read| read.is_torn)
+    }
+
     /// Whether the file was opened by its table, no part of that misleads, and every row leads to its
     /// object. Reads every object.
     pub fn is_sound(&self) -> bool {
@@ -5144,6 +5151,7 @@ mod tests {
             let (found, object) = xref.look_up(id(5));
             assert_eq!(found, expected, "{name}");
             assert_eq!(object.is_some(), place.is_some(), "{name}");
+            assert!(!xref.is_torn(id(5)), "{name}");
             assert_eq!(xref.may_have_lost(id(5)), place.is_none(), "{name}");
             let newest = copies.iter().rposition(|(number, _)| *number == 5).unwrap();
             let newest = (id(5), ObjectPlace::Offset(places[newest]));
@@ -5335,6 +5343,7 @@ mod tests {
                         let name = format!("{dict:?}, {has_older}, {appended:?}");
                         assert_eq!(xref.find(id(5)), found, "{name}");
                         assert_eq!(raw(&xref, 5).as_deref(), Some(shown), "{name}");
+                        assert_eq!(xref.is_torn(id(5)), !has_older, "{name}");
                         let newest = (id(5), ObjectPlace::Offset(torn));
                         assert!(xref.object_places().unwrap().contains(&newest), "{name}");
                         assert!(!xref.is_sound(), "{name}");
@@ -5362,6 +5371,7 @@ mod tests {
             ] {
                 assert_eq!(xref.find(id(5)), found, "{dict:?}");
                 assert_eq!(raw(&xref, 5), Some(data.clone()), "{dict:?}");
+                assert!(!xref.is_torn(id(5)), "{dict:?}");
             }
         }
     }
@@ -5396,12 +5406,47 @@ mod tests {
                     assert_eq!(xref.find(id(5)), five, "{dict}, {appended:?}");
                     assert_eq!(xref.find(id(6)), doubted(six), "{dict}, {appended:?}");
                     assert_eq!(numbers(&xref, [5, 6]), [Some(50), Some(61)], "{dict}");
+                    assert_eq!([5, 6, 9].map(|n| xref.is_torn(id(n))), [true, false, true]);
                     (1..8)
                         .map(|number| xref.find(id(number)))
                         .collect::<Vec<_>>()
                 })
             });
             assert_eq!(answers[0], answers[1], "{dict}");
+        }
+    }
+
+    #[test]
+    fn a_new_table_does_not_make_what_is_torn_certain() {
+        for (dict, data) in texts("5 0 6 3 50 60") {
+            let (mut pdf, entries) = start();
+            let seven = pdf.len();
+            let dict = format!("/Type /ObjStm /N 2 /First 8 {dict}");
+            pdf.extend(unended(7, &dict, &data));
+            pdf.extend(b"\nendobj\n");
+            let newest = pdf.len();
+            let plain = |at: usize| [1, (at >> 8) as u8, at as u8, 0];
+            let offsets = entries.iter().map(|(_, at)| *at).chain([seven]);
+            let mut rows: Vec<_> = offsets.map(plain).collect();
+            rows.extend([[2, 0, 7, 0], [2, 0, 7, 1]]);
+            let index = "/W [1 2 1] /Index [1 2 4 1 7 1 5 2]";
+            pdf.extend(section(index, &rows.concat()));
+            let table = end(pdf, newest);
+            let appended = [table.as_ref(), APPENDED.as_bytes()].concat();
+            for (name, pdf) in [("new table", table), ("appended", appended.into())] {
+                let xref = root_xref(pdf, b"").unwrap();
+                assert!(!xref.is_rebuilt() && !xref.is_sound(), "{name}, {dict}");
+                assert_eq!(numbers(&xref, [4, 5, 6]), [40, 50, 60].map(Some));
+                for (number, index) in [(5, 0), (6, 1)] {
+                    let found = Found::Scanned {
+                        place: ObjectPlace::Packed { stream: 7, index },
+                        newer_unread: true,
+                    };
+                    assert_eq!(xref.find(id(number)), found, "{name}, {dict}");
+                    assert!(xref.is_torn(id(number)), "{name}, {dict}");
+                }
+                assert!(xref.is_torn(id(7)) && !xref.is_torn(id(4)), "{name}");
+            }
         }
     }
 
