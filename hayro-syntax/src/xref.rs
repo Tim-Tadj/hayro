@@ -4761,6 +4761,8 @@ mod tests {
             (number, EntryType::Normal(at))
         }));
         entries.extend([(7, 0), (8, 1)].map(|(n, index)| (n, EntryType::ObjStream(5, index))));
+        // Object 9 has no member there: index 0 is object 7.
+        entries.push((9, EntryType::ObjStream(5, 0)));
         let xref = with_rows(pdf, entries);
 
         assert_eq!(xref.find(id(6)), copy_at(six));
@@ -4780,6 +4782,11 @@ mod tests {
         }
         assert_eq!(numbers(&xref, [6, 7, 8]), [Some(60), Some(70), Some(80)]);
         assert_eq!(xref.packed_object_data(id(7)), Some(&b"70 "[..]));
+        assert_eq!(
+            xref.find(id(9)),
+            Found::Lost(Some(ObjectPlace::Packed { stream: 5, index: 0 }))
+        );
+        assert_eq!(numbers(&xref, [9]), [None]);
     }
 
     #[test]
