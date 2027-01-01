@@ -5,7 +5,7 @@ use crate::filter::Filter;
 use crate::object::Dict;
 use crate::object::Name;
 use crate::object::dict::keys::{DECODE_PARMS, DP, F, FILTER, IDENTITY, LENGTH, NAME, TYPE, XREF};
-use crate::object::{Array, ObjectIdentifier};
+use crate::object::{Array, MaybeRef, ObjectIdentifier};
 use crate::object::{Object, ObjectLike, ObjectRefLike};
 use crate::reader::Reader;
 use crate::reader::{Readable, ReaderContext, ReaderExt, Skippable};
@@ -59,7 +59,12 @@ impl<'a> Stream<'a> {
 
     /// The stream whose dictionary `r` has just read.
     pub(crate) fn behind(r: &mut Reader<'a>, dict: Dict<'a>) -> Option<Self> {
-        let place = DataPlace::read(r, dict.get::<usize>(LENGTH))?;
+        let length = match dict.get_raw(LENGTH) {
+            Some(MaybeRef::Ref(id)) => dict.ctx().length(id),
+            Some(MaybeRef::NotRef(length)) => Some(length),
+            None => None,
+        };
+        let place = DataPlace::read(r, length)?;
         let mut data = r.range(place.start..place.end)?;
         if place.is_open {
             data = &data[..trim_trailing_ascii_whitespace(data)];

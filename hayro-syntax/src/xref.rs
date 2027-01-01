@@ -5593,4 +5593,29 @@ mod tests {
         assert_eq!(xref.look_up(id(5)), (Found::Lost(Some(place)), None));
         assert_eq!(xref.look_up(id(6)), (Found::Nothing, None));
     }
+
+    #[test]
+    fn a_long_chain_of_lengths_does_not_run_out_of_stack() {
+        const STREAMS: usize = 20_000;
+        let read = || {
+            let (mut pdf, mut entries) = start();
+            for number in 10..10 + STREAMS {
+                let next = number + 1;
+                let body = format!("<< /Length {next} 0 R >>\nstream\nab\nendstream");
+                entries.push(put(&mut pdf, number, body));
+            }
+            let newest = put_table(&mut pdf, &entries, "");
+            let first = entries[3].1;
+            let found = [row(first), copy_at(first)];
+            for (xref, found) in [open_at(pdf.clone(), newest), scan_of(pdf)]
+                .iter()
+                .zip(found)
+            {
+                assert_eq!(xref.find(id(10)), found);
+                assert_eq!(raw(xref, 10).as_deref(), Some(&b"ab"[..]));
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        thread.spawn(read).unwrap().join().unwrap();
+    }
 }
