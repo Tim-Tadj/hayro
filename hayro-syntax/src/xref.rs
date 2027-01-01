@@ -4784,7 +4784,10 @@ mod tests {
         assert_eq!(xref.packed_object_data(id(7)), Some(&b"70 "[..]));
         assert_eq!(
             xref.find(id(9)),
-            Found::Lost(Some(ObjectPlace::Packed { stream: 5, index: 0 }))
+            Found::Lost(Some(ObjectPlace::Packed {
+                stream: 5,
+                index: 0
+            }))
         );
         assert_eq!(numbers(&xref, [9]), [None]);
     }
