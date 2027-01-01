@@ -65,9 +65,14 @@ impl Pdf {
         let xref = match root_xref(data.clone(), password) {
             Ok(x) => x,
             Err(e) => match e {
-                XRefError::Unknown => {
-                    fallback(data.clone(), password).ok_or(LoadPdfError::Invalid)?
-                }
+                XRefError::Unknown => match fallback(data.clone(), password) {
+                    Ok(Some(xref)) => xref,
+                    Ok(None) => return Err(LoadPdfError::Invalid),
+                    Err(XRefError::Encryption(error)) => {
+                        return Err(LoadPdfError::Decryption(error));
+                    }
+                    Err(_) => return Err(LoadPdfError::Invalid),
+                },
                 XRefError::TooLarge => return Err(LoadPdfError::TooLarge),
                 XRefError::Encryption(e) => return Err(LoadPdfError::Decryption(e)),
             },

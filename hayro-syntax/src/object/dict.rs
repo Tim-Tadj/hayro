@@ -249,45 +249,6 @@ fn read_inner<'a>(
     }))))
 }
 
-pub(crate) struct DictProbe<'a> {
-    pub(crate) data: &'a [u8],
-    pub(crate) has_root: bool,
-    pub(crate) has_type: bool,
-}
-
-pub(crate) fn probe_dict<'a>(
-    r: &mut Reader<'a>,
-    ctx: &ReaderContext<'a>,
-    start_tag: Option<&[u8]>,
-    end_tag: &[u8],
-) -> Option<DictProbe<'a>> {
-    let mut has_root = false;
-    let mut has_type = false;
-
-    let data = parse_dict_with(
-        r,
-        ctx,
-        start_tag,
-        end_tag,
-        #[inline]
-        |name, _, _value_reader| {
-            if name.as_ref() == keys::ROOT {
-                has_root = true;
-            } else if name.as_ref() == keys::TYPE {
-                has_type = true;
-            }
-
-            Some(())
-        },
-    )?;
-
-    Some(DictProbe {
-        data,
-        has_root,
-        has_type,
-    })
-}
-
 fn parse_dict_with<'a, F>(
     r: &mut Reader<'a>,
     ctx: &ReaderContext<'a>,
