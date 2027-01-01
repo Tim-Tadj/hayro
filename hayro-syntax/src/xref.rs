@@ -465,6 +465,11 @@ fn trailers<'a>(data: &'a [u8], copies: &[Copy], doubt: &[Range<usize>]) -> Vec<
         if in_readable(copies, at) || dict_starts.contains(&at) {
             continue;
         }
+        let mut peek = Reader::new(&data[at + 2..]);
+        peek.skip_white_spaces_and_comments();
+        if !matches!(peek.peek_byte(), Some(b'/') | Some(b'>')) {
+            continue;
+        }
         let mut reader = Reader::new(&data[at..]);
         if let Some(dict) = reader.read_with_context::<Dict<'_>>(&ReaderContext::dummy())
             && dict.contains_key(ROOT)
@@ -569,6 +574,7 @@ impl<'a> Scan<'a> {
         let unpack = |decryptor| Unpacked::new(&xref, &copies, &streams, decryptor);
 
         let mut error = None;
+        let mut took_sound_key = false;
         let mut unpacked: Vec<Unpacked> = vec![];
         let mut first: Option<&Trailer<'a>> = None;
         let mut chosen: Option<(&Trailer<'a>, usize)> = None;
@@ -582,13 +588,14 @@ impl<'a> Scan<'a> {
             {
                 Ok(decryptor) => decryptor,
                 Err(why) => {
-                    // One in doubt may be another file's.
-                    if !trailer.in_doubt || first.is_none() {
+                    // One in doubt may be another file's, and they come last.
+                    if !trailer.in_doubt || !took_sound_key {
                         error.get_or_insert(why);
                     }
                     continue;
                 }
             };
+            took_sound_key |= !trailer.in_doubt;
             // The last trailer of a linearized file names no root and no key.
             let Some(root) = trailer.dict.get_ref(ROOT) else {
                 continue;
@@ -3309,6 +3316,46 @@ mod tests {
             }
             assert_eq!(open("testpw").unwrap().pages().len(), 1);
         }
+    }
+
+    #[test]
+    fn a_trailer_in_doubt_with_a_key_does_not_refuse_an_unprotected_file() {
+        let bogus = "<< /Filter /Standard /V 2 /R 3 /Length 128 /P -4 \
+            /O <00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff> \
+            /U <ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100> >>";
+        let stream = format!(
+            "7 0 obj\n<< /Length 5 >>\nstream\ntrailer\n<< /Encrypt {bogus} /Root 1 0 R \
+             /ID [<aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa><bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb>] >>\n\
+             endstream\nendobj\n"
+        );
+        // A trailer outside doubt took no key (the last trailer of a linearized file), so the
+        // doubtful key may be another file's: the file asks for no password.
+        let rootless = format!("{SCAN_HEAD}{stream}trailer\n<< /Size 9 >>\n");
+        assert_eq!(opened(&rootless).pages().len(), 1);
+        // A protected file embedded in an open stream, under the same rootless outer trailer.
+        let mut enc = std::fs::read("../tests/pdfs/custom/password_encrypted_aes_256.pdf").unwrap();
+        enc.truncate(findr_needle(&enc, b"startxref").unwrap());
+        let embedded = format!("{SCAN_HEAD}7 0 obj\n<< /Length 5 >>\nstream\n");
+        let mut outer = embedded.into_bytes();
+        outer.extend_from_slice(&enc);
+        outer.extend_from_slice(b"\nendstream\nendobj\ntrailer\n<< /Size 9 >>\n");
+        assert_eq!(crate::pdf::Pdf::new(outer).unwrap().pages().len(), 1);
+        // With no trailer outside doubt at all, the doubtful key stands: refuse.
+        let alone = format!("%PDF-1.7\n{SCAN_HEAD}{stream}");
+        assert!(matches!(
+            crate::pdf::Pdf::new(alone.into_bytes()),
+            Err(crate::pdf::LoadPdfError::Decryption(
+                DecryptionError::PasswordProtected
+            ))
+        ));
+    }
+
+    #[test]
+    fn a_run_of_dict_starts_is_not_parsed_one_by_one() {
+        let objects = format!("{SCAN_HEAD}{}", "<<".repeat(200_000));
+        let started = std::time::Instant::now();
+        assert_eq!(opened(&objects).pages().len(), 1);
+        assert!(started.elapsed().as_secs() < 5);
     }
 
     #[test]
